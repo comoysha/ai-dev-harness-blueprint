@@ -1,0 +1,233 @@
+"""Unit tests for merge_gate (separation of powers, human proof, locks & overlap retest)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from merge_gate import (  # noqa: E402
+    ConfirmProof,
+    GateBlocked,
+    MergeGate,
+    PendingStore,
+    is_exact_confirm_phrase,
+    parse_fixes_issue,
+)
+
+
+class MergeGateTests(unittest.TestCase):
+    def _base_pr(self, sha: str = "a" * 40, base: str = "main", body: str = "Fixes ISSUE-17\n说明") -> dict:
+        return {
+            "number": 42,
+            "url": "https://github.com/acme/acme-app/pull/42",
+            "state": "OPEN",
+            "head_sha": sha,
+            "base_branch": base,
+            "body": body,
+        }
+
+    def _base_wt(self, sha: str = "a" * 40, base: str = "main") -> dict:
+        return {
+            "is_main_checkout": False,
+            "is_ephemeral_runner_dir": False,
+            "is_dirty": False,
+            "local_sha": sha,
+            "remote_sha": sha,
+            "branch": "feat/issue-17",
+            "base_branch": base,
+        }
+
+    def test_parsers(self) -> None:
+        self.assertEqual(parse_fixes_issue("- Fixes ISSUE-17\n正文"), "ISSUE-17")
+        self.assertIsNone(parse_fixes_issue("顺便提到 Fixes ISSUE-99 但不在行首"))
+        self.assertTrue(is_exact_confirm_phrase("<!-- tag:1 -->\n我测过了\n<!-- end -->"))
+        self.assertFalse(is_exact_confirm_phrase("我测过了，顺便改点别的"))
+
+    def test_prepare_guards_and_separation_of_powers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = PendingStore(Path(td))
+            gate = MergeGate(store, owner_tracker_id="human-1", owner_github_login="alice")
+            t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+
+            # Reject main checkout & ephemeral dir
+            with self.assertRaises(GateBlocked):
+                gate.prepare("ISSUE-17", self._base_pr(), {**self._base_wt(), "is_main_checkout": True}, lambda: True)
+            with self.assertRaises(GateBlocked):
+                gate.prepare(
+                    "ISSUE-17", self._base_pr(), {**self._base_wt(), "is_ephemeral_runner_dir": True}, lambda: True
+                )
+
+            # Prepare writes pending record at agent_review without merging
+            res = gate.prepare(
+                "ISSUE-17",
+                self._base_pr(),
+                self._base_wt(),
+                checks_runner=lambda: True,
+                testbench_runner=lambda: True,
+                branch_pkg_runner=lambda: True,
+                now=t0,
+            )
+            self.assertEqual(res["status"], "prepared")
+            self.assertEqual(res["record"]["stage"], "agent_review")
+
+            # Developer agent cannot self-approve to in_review
+            with self.assertRaises(GateBlocked):
+                gate.apply_review_verdict("ISSUE-17", actor_role="developer_agent", verdict="approved")
+
+            # Independent reviewer moves agent_review -> in_review
+            reviewed = gate.apply_review_verdict("ISSUE-17", actor_role="reviewer", verdict="approved")
+            self.assertEqual(reviewed["stage"], "in_review")
+            self.assertTrue(reviewed["code_reviewed"])
+
+    def test_confirm_blocks_agents_stale_proofs_and_drift(self) -> None:
+        sha = "a" * 40
+        t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+        t_before = t0 - dt.timedelta(minutes=5)
+        t_after = t0 + dt.timedelta(minutes=5)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = PendingStore(Path(td))
+            gate = MergeGate(store, owner_tracker_id="human-1", owner_github_login="alice")
+            gate.prepare("ISSUE-17", self._base_pr(sha), self._base_wt(sha), lambda: True, now=t0)
+
+            noop_merge: list[tuple[int, str]] = []
+            common = {
+                "pr_fetcher": lambda: self._base_pr(sha),
+                "worktree_checker": lambda _s: None,
+                "unresolved_reviews_fn": lambda: 0,
+                "overlap_retest_fn": lambda _r: None,
+                "merger_fn": lambda n, s: noop_merge.append((n, s)),
+                "teardown_fn": lambda _r: None,
+            }
+
+            # Agent trying to confirm via tracker status -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-17",
+                    ConfirmProof(kind="tracker_status", confirmed_at=t_after, status="测试通过", actor_type="agent", actor_id="bot-1"),
+                    **common,
+                )
+
+            # Wrong human on PR comment -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-17",
+                    ConfirmProof(kind="pr_comment", confirmed_at=t_after, author_login="bob", comment_body="我测过了"),
+                    **common,
+                )
+
+            # Non-TTY terminal confirm -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-17",
+                    ConfirmProof(kind="terminal_tty", confirmed_at=t_after, is_tty=False, terminal_input="我测过了"),
+                    **common,
+                )
+
+            # Stale confirmation earlier than prepared_at -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-17",
+                    ConfirmProof(kind="tracker_status", confirmed_at=t_before, status="测试通过", actor_type="member", actor_id="human-1"),
+                    **common,
+                )
+
+            # Post-acceptance commit drift -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-17",
+                    ConfirmProof(kind="tracker_status", confirmed_at=t_after, status="测试通过", actor_type="member", actor_id="human-1"),
+                    **{**common, "pr_fetcher": lambda: self._base_pr("b" * 40)},
+                )
+
+            # Unresolved review thread -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-17",
+                    ConfirmProof(kind="tracker_status", confirmed_at=t_after, status="测试通过", actor_type="member", actor_id="human-1"),
+                    **{**common, "unresolved_reviews_fn": lambda: 2},
+                )
+
+            self.assertEqual(noop_merge, [])
+
+    def test_confirm_success_overlap_retest_and_dead_pid_lock_recovery(self) -> None:
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+        t_after = t0 + dt.timedelta(minutes=5)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = PendingStore(Path(td))
+            gate = MergeGate(store, owner_tracker_id="human-1", owner_github_login="alice")
+            gate.prepare("ISSUE-17", self._base_pr(sha1), self._base_wt(sha1), lambda: True, now=t0)
+
+            # Simulate stale lock left by dead PID 999999
+            stale = store.locks_dir / "ISSUE-17"
+            stale.mkdir(parents=True, exist_ok=True)
+            (stale / "pid").write_text("999999", encoding="utf-8")
+
+            merged_calls: list[tuple[int, str]] = []
+            teardown_calls: list[str] = []
+            out = gate.confirm(
+                "ISSUE-17",
+                ConfirmProof(kind="pr_comment", confirmed_at=t_after, author_login="alice", comment_body="我测过了"),
+                pr_fetcher=lambda: self._base_pr(sha1),
+                worktree_checker=lambda _s: None,
+                unresolved_reviews_fn=lambda: 0,
+                overlap_retest_fn=lambda _r: sha2,
+                merger_fn=lambda pr_num, s: merged_calls.append((pr_num, s)),
+                teardown_fn=lambda rec: teardown_calls.append(rec["issue"]),
+            )
+            self.assertTrue(out["merged"])
+            self.assertEqual(merged_calls, [(42, sha2)])
+            self.assertEqual(teardown_calls, ["ISSUE-17"])
+            self.assertIsNone(store.load_pending("ISSUE-17"))
+
+            # Live lock rejects concurrent confirm
+            gate.prepare("ISSUE-18", self._base_pr(sha1, body="Fixes ISSUE-18"), self._base_wt(sha1), lambda: True, now=t0)
+            live = store.locks_dir / "ISSUE-18"
+            live.mkdir(parents=True, exist_ok=True)
+            (live / "pid").write_text(str(os.getpid()), encoding="utf-8")
+            with self.assertRaises(GateBlocked):
+                gate.confirm(
+                    "ISSUE-18",
+                    ConfirmProof(kind="terminal_tty", confirmed_at=t_after, is_tty=True, terminal_input="我测过了"),
+                    pr_fetcher=lambda: self._base_pr(sha1),
+                    worktree_checker=lambda _s: None,
+                    unresolved_reviews_fn=lambda: 0,
+                    overlap_retest_fn=lambda _r: None,
+                    merger_fn=lambda _n, _s: None,
+                    teardown_fn=lambda _r: None,
+                )
+
+    def test_longline_subtask_vs_inactive_longline(self) -> None:
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory() as td:
+            gate = MergeGate(PendingStore(Path(td)), owner_tracker_id="human-1", owner_github_login="alice")
+            ok = gate.prepare(
+                "ISSUE-21",
+                self._base_pr(sha, base="long/issue-10", body="Fixes ISSUE-21"),
+                self._base_wt(sha, base="long/issue-10"),
+                checks_runner=lambda: True,
+                active_longlines={"long/issue-10"},
+            )
+            self.assertEqual(ok["status"], "longline_authorized")
+
+            with self.assertRaises(GateBlocked):
+                gate.prepare(
+                    "ISSUE-22",
+                    self._base_pr(sha, base="long/issue-99", body="Fixes ISSUE-22"),
+                    self._base_wt(sha, base="long/issue-99"),
+                    checks_runner=lambda: True,
+                    active_longlines={"long/issue-10"},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

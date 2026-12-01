@@ -1,0 +1,166 @@
+{
+  "_comment": "脱敏版声明式项目配置示例（acme-app）。单底座模式下，业务仓库只需维护此声明文件。",
+  "project": "acme-app",
+  "issue_prefix": "ISSUE",
+  "base_branch": "main",
+  "worktree": {
+    "port_range": [43101, 43149],
+    "setup": "scripts/dev/worktree_setup.sh",
+    "teardown": "scripts/dev/worktree_teardown.sh",
+    "shared_files": [".env.shared"],
+    "branch_images": ["acme-app:local-{slug}"],
+    "data_isolation": {
+      "strategy": "isolated-copy",
+      "snapshot_manifest": "data/client-data.json"
+    }
+  },
+  "testbench": {
+    "up": "scripts/dev/testbench_up.sh",
+    "down": "scripts/dev/testbench_down.sh",
+    "restore": "scripts/dev/testbench_restore.sh"
+  },
+  "tailscale": {
+    "host_template": "dev-box.example.ts.net",
+    "external_port_offset": 10000
+  },
+  "client": {
+    "version": 1,
+    "mode": "remote",
+    "max_age_seconds": 7200,
+    "backend": {
+      "port": "worktree",
+      "health_path": "/api/harness/identity",
+      "identity": {
+        "commit": "commit",
+        "instance": ["pid", "started_at"],
+        "pid": "pid"
+      },
+      "ownership": {
+        "kind": "docker",
+        "container": "acme-api-{slug}",
+        "worktree_label": "acme.served_worktree",
+        "branch_label": "acme.served_branch",
+        "container_port": 8080,
+        "data_mount": "/data",
+        "data_path": "data"
+      }
+    },
+    "testbench": {
+      "port": "worktree"
+    },
+    "public": {
+      "url_template": "https://dev-box.example.ts.net:{external_port}",
+      "connect_ip_command": ["tailscale", "ip", "-4"]
+    },
+    "data": {
+      "manifest": "data/client-data.json",
+      "probe": {
+        "command": ["python3", "scripts/dev/client_adapter.py", "probe"]
+      }
+    },
+    "artifacts": {
+      "ios": {
+        "path_command": ["python3", "scripts/dev/client_adapter.py", "artifact-path", "--platform", "ios"],
+        "inspect": {
+          "command": ["python3", "scripts/dev/client_adapter.py", "inspect", "{artifact}"]
+        }
+      },
+      "android": {
+        "path_command": ["python3", "scripts/dev/client_adapter.py", "artifact-path", "--platform", "android"],
+        "inspect": {
+          "command": ["python3", "scripts/dev/client_adapter.py", "inspect", "{artifact}"]
+        }
+      }
+    }
+  },
+  "tests": {
+    "runner": "pytest -v {tests}",
+    "pattern": "^tests/.*_test\\.py$|^tests/.*/test_.*\\.py$",
+    "always": [
+      "tests/structure_test.py"
+    ],
+    "related": [
+      {
+        "match": "^services/([^/]+)/",
+        "tests": ["tests/services/test_\\1.py"]
+      },
+      {
+        "match": "^shared/contracts/",
+        "tests": ["tests/api/test_contracts.py", "tests/mobile/test_sync.py"]
+      }
+    ],
+    "platforms": {
+      "ios": {
+        "related": [
+          {
+            "match": "^apps/ios/",
+            "tests": ["tests/mobile/test_ios_smoke_plan.py"]
+          }
+        ]
+      }
+    },
+    "guard": {
+      "runners": ["pytest", "pnpm vitest"],
+      "suite": ["tests", "."],
+      "allow": ["scripts/dev/full_check.sh"]
+    }
+  },
+  "platform_impact": {
+    "runtime_paths": "^(shared/contracts/|api/v1/schema\\.json$)",
+    "web_paths": "^apps/web/",
+    "check_paths": "^(tests/|scripts/dev/.*_check\\.py$)",
+    "shared_paths": "^(shared/|api/|package\\.json$)",
+    "platforms": {
+      "ios": {
+        "paths": "^apps/ios/"
+      },
+      "android": {
+        "paths": "^apps/android/"
+      }
+    }
+  },
+  "merge": {
+    "checks": "bash scripts/dev/full_check.sh",
+    "method": "squash",
+    "require_human_confirm": true
+  },
+  "release": {
+    "schedule": {
+      "mode": "daily",
+      "at": "20:00"
+    },
+    "packages": {
+      "ios": {
+        "hub_id": "acme-ios",
+        "paths": "^apps/ios/",
+        "remote_recipe": "production-ipa"
+      },
+      "android": {
+        "hub_id": "acme-android",
+        "paths": "^apps/android/",
+        "remote_recipe": "production-apk"
+      }
+    },
+    "branch_package": {
+      "platforms": {
+        "ios": {
+          "paths": "^apps/ios/",
+          "publish": "scripts/dev/publish_ios_branch_build.sh"
+        },
+        "android": {
+          "paths": "^apps/android/",
+          "publish": "scripts/dev/publish_android_branch_build.sh"
+        }
+      }
+    },
+    "deploy": {
+      "version_url": "https://api.acme-app.example.invalid/healthz",
+      "sha_field": "sha",
+      "paths": "^(api/|services/|Dockerfile$)",
+      "timeout_minutes": 20
+    }
+  },
+  "not_needed": {
+    "desktop_mac": "本示例项目仅包含 Web、iOS 与 Android 三端，无独立桌面客户端"
+  }
+}

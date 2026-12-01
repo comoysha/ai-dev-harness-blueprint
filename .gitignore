@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+.idea/
+.vscode/
+
+# Local harness runtime & secrets
+.env
+.env.local
+.harness-workspace.json
+*.log
