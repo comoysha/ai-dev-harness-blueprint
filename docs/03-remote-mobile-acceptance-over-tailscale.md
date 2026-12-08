@@ -34,10 +34,19 @@ flowchart LR
 | 关口 | 检查内容 | 责任组件 | 核心规则 |
 |---|---|---|---|
 | **1. 服务真在跑且归属正确** | `127.0.0.1:<worktree_port>` 上存在监听进程或 Docker 容器 | 项目 `testbench.up` + `client_env_contract` | 监听 PID 的 `cwd` 或容器 Label 必须严格匹配当前 Worktree；禁止监听 `0.0.0.0` 暴露到局域网 |
-| **2. Tailscale Serve 已暴露** | `https://<tailscale_host>:<worktree_port + 10000>` 正确反代至本地端口 | `install-hub expose` | 采用确定性公式 **`对外端口 = 本机端口 + 10000`**；**严禁开启公网 Funnel**；若路由冲突则直接拒绝覆写，创建后必须读回配置复核 |
+| **2. Tailscale Serve 全生命周期自动托管** | `https://<tailscale_host>:<worktree_port + 10000>` 正确反代至本地端口，并在收尾时精确回收 | `prepare` / `restore` / `teardown` 自动托管 | 采用确定性公式 **`对外端口 = 本机端口 + 10000`**；`prepare` 与宿主机重启 `restore` 自动核验本地进程归属后执行 `expose`；**严禁开启公网 Funnel**；`teardown` 仅在配置排他精确匹配 `127.0.0.1:<port>` 时才执行 Fail-Closed `unexpose` 并读回复核，防止误撤其他服务 |
 | **3. Tailscale ACL 放行** | `policy.hujson` 中手机所在设备组允许访问 `<port_range + 10000>` | `onboard` + GitOps ACL 仓库 | 新项目接入时体检自动检查端口段是否在 ACL 放行范围；缺口由工具自动生成分支和 PR，**交由人类在 GitHub 合并上线**，Agent 不直接修改 ACL 线上控制台 |
 
-> **本机自测防坑提示**：开发机如果开了本地 HTTP/SOCKS 代理，直接 `curl https://dev-box.example.ts.net:...` 可能会被代理劫持超时。契约校验器在常规 HTTPS 请求失败时，允许通过 `connect_ip_command`（如 `tailscale ip -4`）结合 `curl --noproxy '*' --resolve <host>:<port>:<tailscale_ip>` 重试——**同时强制保留原 Hostname、TLS SNI 与完整证书链校验**，并在证据中诚实标注 `route: "explicit-resolve"`（明确区分于普通 DNS 链路正常）。
+> **本机代理与 Fake-IP 避坑提示**：开发机若开启了本机 HTTP/SOCKS 或 TUN 透明代理（典型特征是域名被劫持解析到 `198.18.0.0/15` Fake-IP 网段），直接访问 `https://dev-box.example.ts.net:...` 往往会超时或握手失败。契约校验器提供两层严格 TLS 逃生模式：
+> 1. 常规 HTTPS 失败时，可通过 `connect_ip_command`（如 `tailscale ip -4`）结合 `curl --noproxy '*' --resolve <host>:<port>:<tailscale_ip>` 重试；
+> 2. 在纯 Python 进程内或检测到目标域名解析落入 `198.18.0.0/15` Fake-IP 段时，可在进程内起一个临时 `127.0.0.1:0` 回环转发器直连真实 Tailnet IP，并**始终对原 `dev-box.example.ts.net` 主机名执行完整的 TLS SNI 与证书链校验**（严禁降级 `verify=False`），同时在校验结果中诚实标注 `route: "explicit-resolve"`。
+
+### Tailscale Serve 全生命周期闭环与交付地址协议
+
+Tailscale 映射不再依赖某个发包脚本“顺手开一下”，而是纳入热测试台的完整生命周期托管：
+- **启动与恢复自动暴露（`prepare` / `restore`）**：热测试台就绪并完成归属核验后自动执行 `expose`，宿主机重启恢复热现场时同步重建对应端口映射；
+- **排他精确匹配自动撤销（`teardown`）**：Worktree 安全回收前，先读取当前 Serve 配置，**仅当该对外端口排他且精确指向 `127.0.0.1:<worktree_port>` 时**才执行 `unexpose`，撤销后再次读回复核（Fail-Closed）；若发现端口已被其他宿主机服务占用，拒绝盲删并告警；
+- **交付评论强制贴远程访问地址**：只要 `gate prepare` 起好了测试台并输出 Tailscale 地址，交付评论的「结果 / 你来验证」栏**必须直接贴出完整远程 HTTPS 地址**（`https://dev-box.example.ts.net:<port+10000>/<具体验证路径>`），禁止只给手机无法打开的 `http://127.0.0.1:<port>`；若远端暴露未开通须如实说明。
 
 ---
 
