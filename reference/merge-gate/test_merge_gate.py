@@ -16,6 +16,7 @@ from merge_gate import (  # noqa: E402
     GateBlocked,
     MergeGate,
     PendingStore,
+    format_parent_handoffs,
     is_exact_confirm_phrase,
     parse_fixes_issue,
 )
@@ -227,6 +228,182 @@ class MergeGateTests(unittest.TestCase):
                     checks_runner=lambda: True,
                     active_longlines={"long/issue-10"},
                 )
+
+    def test_review_bounce_circuit_breaker_and_reset(self) -> None:
+        sha = "d" * 40
+        with tempfile.TemporaryDirectory() as td:
+            store = PendingStore(Path(td))
+            gate = MergeGate(
+                store,
+                owner_tracker_id="human-1",
+                owner_github_login="alice",
+                max_review_bounces=2,
+            )
+            gate.prepare("ISSUE-30", self._base_pr(sha, body="Fixes ISSUE-30"), self._base_wt(sha), lambda: True)
+
+            # Bounce 1 & 2 -> return to in_progress with fresh_session_required=True
+            b1 = gate.apply_review_verdict("ISSUE-30", actor_role="reviewer", verdict="changes_requested")
+            self.assertEqual(b1["stage"], "in_progress")
+            self.assertEqual(b1["review_bounces"], 1)
+            self.assertTrue(b1["fresh_session_required"])
+            self.assertFalse(b1["circuit_broken"])
+
+            gate.prepare("ISSUE-30", self._base_pr(sha, body="Fixes ISSUE-30"), self._base_wt(sha), lambda: True)
+            b2 = gate.apply_review_verdict("ISSUE-30", actor_role="reviewer", verdict="changes_requested")
+            self.assertEqual(b2["stage"], "in_progress")
+            self.assertEqual(b2["review_bounces"], 2)
+            self.assertTrue(b2["fresh_session_required"])
+            self.assertFalse(b2["circuit_broken"])
+
+            # Bounce 3 (N+1) -> circuit breaker trips to needs_human
+            gate.prepare("ISSUE-30", self._base_pr(sha, body="Fixes ISSUE-30"), self._base_wt(sha), lambda: True)
+            b3 = gate.apply_review_verdict("ISSUE-30", actor_role="reviewer", verdict="changes_requested")
+            self.assertEqual(b3["stage"], "needs_human")
+            self.assertEqual(b3["review_bounces"], 3)
+            self.assertTrue(b3["circuit_broken"])
+            self.assertFalse(b3["fresh_session_required"])
+
+            # Human replies -> reset_review_bounces clears counter and breaker
+            reset = gate.reset_review_bounces("ISSUE-30")
+            self.assertEqual(reset["stage"], "in_progress")
+            self.assertEqual(reset["review_bounces"], 0)
+            self.assertFalse(reset["circuit_broken"])
+
+            # Approved clears bounces & circuit_broken
+            gate.apply_review_verdict("ISSUE-30", actor_role="reviewer", verdict="changes_requested")
+            approved = gate.apply_review_verdict("ISSUE-30", actor_role="reviewer", verdict="approved")
+            self.assertEqual(approved["stage"], "in_review")
+            self.assertTrue(approved["code_reviewed"])
+            self.assertEqual(approved["review_bounces"], 0)
+            self.assertFalse(approved["circuit_broken"])
+
+            # max_review_bounces <= 0 disables circuit breaker
+            gate_off = MergeGate(store, "human-1", "alice", max_review_bounces=0)
+            gate_off.prepare("ISSUE-31", self._base_pr(sha, body="Fixes ISSUE-31"), self._base_wt(sha), lambda: True)
+            for idx in range(1, 5):
+                rec = gate_off.apply_review_verdict("ISSUE-31", actor_role="reviewer", verdict="changes_requested")
+                self.assertEqual(rec["stage"], "in_progress")
+                self.assertEqual(rec["review_bounces"], idx)
+                self.assertFalse(rec["circuit_broken"])
+
+    def test_skip_review_fast_track_guards_and_honest_flag(self) -> None:
+        sha = "e" * 40
+        with tempfile.TemporaryDirectory() as td:
+            store = PendingStore(Path(td))
+            gate = MergeGate(store, owner_tracker_id="human-1", owner_github_login="alice")
+
+            # Cannot skip prepare
+            with self.assertRaises(GateBlocked):
+                gate.skip_review_to_in_review(
+                    "ISSUE-40",
+                    pr_fetcher=lambda: self._base_pr(sha, body="Fixes ISSUE-40"),
+                    skip_review_granted_by_human=True,
+                )
+
+            gate.prepare("ISSUE-40", self._base_pr(sha, body="Fixes ISSUE-40"), self._base_wt(sha), lambda: True)
+            # Simulate stale code_reviewed=True from an earlier round
+            stale = store.load_pending("ISSUE-40")
+            assert stale is not None
+            stale["code_reviewed"] = True
+            store.save_pending(stale)
+
+            # Without human grant -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.skip_review_to_in_review(
+                    "ISSUE-40",
+                    pr_fetcher=lambda: self._base_pr(sha, body="Fixes ISSUE-40"),
+                    skip_review_granted_by_human=False,
+                )
+
+            # SHA drift -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.skip_review_to_in_review(
+                    "ISSUE-40",
+                    pr_fetcher=lambda: self._base_pr("f" * 40, body="Fixes ISSUE-40"),
+                    skip_review_granted_by_human=True,
+                )
+
+            # Concurrent label revocation / cancellation during recheck -> blocked
+            with self.assertRaises(GateBlocked):
+                gate.skip_review_to_in_review(
+                    "ISSUE-40",
+                    pr_fetcher=lambda: self._base_pr(sha, body="Fixes ISSUE-40"),
+                    skip_review_granted_by_human=True,
+                    latest_state_recheck_fn=lambda: {"skip_review_granted_by_human": False, "cancelled": False},
+                )
+            with self.assertRaises(GateBlocked):
+                gate.skip_review_to_in_review(
+                    "ISSUE-40",
+                    pr_fetcher=lambda: self._base_pr(sha, body="Fixes ISSUE-40"),
+                    skip_review_granted_by_human=True,
+                    latest_state_recheck_fn=lambda: {"skip_review_granted_by_human": True, "cancelled": True},
+                )
+
+            # Authorized fast-track succeeds and honestly keeps code_reviewed=False
+            fast = gate.skip_review_to_in_review(
+                "ISSUE-40",
+                pr_fetcher=lambda: self._base_pr(sha, body="Fixes ISSUE-40"),
+                skip_review_granted_by_human=True,
+                latest_state_recheck_fn=lambda: {"skip_review_granted_by_human": True, "cancelled": False},
+            )
+            self.assertEqual(fast["stage"], "in_review")
+            self.assertFalse(fast["code_reviewed"])
+            self.assertTrue(fast["skip_review"])
+
+    def test_longline_handoff_gate_and_bounded_context_injection(self) -> None:
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory() as td:
+            gate = MergeGate(PendingStore(Path(td)), owner_tracker_id="human-1", owner_github_login="alice")
+
+            # Explicit handoff_present=False -> Fail-Closed
+            with self.assertRaises(GateBlocked):
+                gate.prepare(
+                    "ISSUE-51",
+                    self._base_pr(sha, base="long/issue-10", body="Fixes ISSUE-51"),
+                    self._base_wt(sha, base="long/issue-10"),
+                    checks_runner=lambda: True,
+                    active_longlines={"long/issue-10"},
+                    handoff_present=False,
+                )
+
+            # require_handoff=True with handoff_present=None -> Fail-Closed
+            with self.assertRaises(GateBlocked):
+                gate.prepare(
+                    "ISSUE-51",
+                    self._base_pr(sha, base="long/issue-10", body="Fixes ISSUE-51"),
+                    self._base_wt(sha, base="long/issue-10"),
+                    checks_runner=lambda: True,
+                    active_longlines={"long/issue-10"},
+                    require_handoff=True,
+                )
+
+            # Sync conflict subtask & explicit skip_handoff_check are exempt
+            for kwargs in (
+                {"handoff_present": False, "is_sync_conflict": True},
+                {"handoff_present": False, "skip_handoff_check": True},
+                {"handoff_present": True, "require_handoff": True},
+            ):
+                res = gate.prepare(
+                    "ISSUE-51",
+                    self._base_pr(sha, base="long/issue-10", body="Fixes ISSUE-51"),
+                    self._base_wt(sha, base="long/issue-10"),
+                    checks_runner=lambda: True,
+                    active_longlines={"long/issue-10"},
+                    **kwargs,
+                )
+                self.assertEqual(res["status"], "longline_authorized")
+
+        # format_parent_handoffs: excludes self, caps max_items, max_per_item, max_total
+        items = [{"issue": f"ISSUE-{i}", "text": f"contract-{i} " + ("x" * 120)} for i in range(1, 12)]
+        items.append({"issue": "ISSUE-99", "text": "self-should-be-excluded"})
+        out = format_parent_handoffs(items, current_issue="issue-99", max_items=4, max_per_item=40, max_total=120)
+        self.assertNotIn("ISSUE-99", out)
+        self.assertNotIn("ISSUE-1\n", out)
+        self.assertIn("ISSUE-8", out)
+        self.assertLessEqual(len(out), 120)
+        for block in out.split("\n\n"):
+            body = block.split("\n", 1)[1]
+            self.assertLessEqual(len(body), 40)
 
 
 if __name__ == "__main__":

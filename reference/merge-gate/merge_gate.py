@@ -40,6 +40,56 @@ def is_exact_confirm_phrase(body: str, phrase: str = "我测过了") -> bool:
     return cleaned == phrase
 
 
+def format_parent_handoffs(
+    handoffs: list[dict[str, Any]],
+    current_issue: str,
+    max_items: int = 8,
+    max_per_item: int = 500,
+    max_total: int = 3000,
+) -> str:
+    """Build bounded upstream handoff context for a downstream longline subtask.
+
+    Excludes `current_issue`, keeps the most recent `max_items`, caps each item at
+    `max_per_item` characters, and caps the combined output at `max_total` characters.
+    """
+    if max_items <= 0 or max_per_item <= 0 or max_total <= 0:
+        return ""
+
+    cur = current_issue.strip().upper()
+    eligible = [
+        item
+        for item in handoffs
+        if isinstance(item, dict) and str(item.get("issue", "")).strip().upper() != cur
+    ]
+    recent = eligible[-max_items:]
+
+    blocks: list[str] = []
+    used = 0
+    for item in recent:
+        issue_id = str(item.get("issue", "UNKNOWN")).strip().upper()
+        raw_text = str(item.get("text") if "text" in item else item.get("body", "")).strip()
+        if not raw_text:
+            continue
+        if len(raw_text) > max_per_item:
+            cutoff = max(0, max_per_item - 3)
+            raw_text = raw_text[:cutoff] + ("..." if max_per_item >= 3 else "")
+
+        entry = f"### {issue_id}\n{raw_text}"
+        sep = "\n\n" if blocks else ""
+        projected = used + len(sep) + len(entry)
+        if projected <= max_total:
+            blocks.append(entry)
+            used = projected
+            continue
+
+        remaining = max_total - used - len(sep)
+        if remaining > len(f"### {issue_id}\n") + 3:
+            blocks.append(entry[: remaining - 3] + "...")
+        break
+
+    return "\n\n".join(blocks)
+
+
 @dataclass(frozen=True)
 class ConfirmProof:
     """Structured evidence proving who confirmed acceptance and when."""
@@ -143,12 +193,14 @@ class MergeGate:
         owner_github_login: str,
         confirm_status: str = "测试通过",
         confirm_phrase: str = "我测过了",
+        max_review_bounces: int = 2,
     ) -> None:
         self.store = store
         self.owner_tracker_id = owner_tracker_id
         self.owner_github_login = owner_github_login
         self.confirm_status = confirm_status
         self.confirm_phrase = confirm_phrase
+        self.max_review_bounces = max_review_bounces
 
     def prepare(
         self,
@@ -160,6 +212,10 @@ class MergeGate:
         branch_pkg_runner: Callable[[], bool] | None = None,
         active_longlines: set[str] | None = None,
         now: dt.datetime | None = None,
+        handoff_present: bool | None = None,
+        is_sync_conflict: bool = False,
+        skip_handoff_check: bool = False,
+        require_handoff: bool = False,
     ) -> dict[str, Any]:
         """Prepare an issue PR for review; never merges into mainline."""
         if worktree_state.get("is_main_checkout"):
@@ -188,6 +244,11 @@ class MergeGate:
         if is_longline:
             if base == "main" or base not in (active_longlines or set()):
                 raise GateBlocked(f"目标长线 {base} 未登记或已非活跃状态，拒绝合入")
+            if not is_sync_conflict and not skip_handoff_check:
+                if handoff_present is False or (require_handoff and not handoff_present):
+                    raise GateBlocked(
+                        f"长线父任务缺少子卡 {issue.upper()} 的 `<!-- longline-handoff -->` 交接契约，拒绝合入长线"
+                    )
 
         if not checks_runner():
             raise GateBlocked("全量检查未通过，阻断进入验收")
@@ -206,6 +267,7 @@ class MergeGate:
             raise GateBlocked("检查或测试台钩子修改了源码，验收计划失效")
 
         ts = now or dt.datetime.now(dt.timezone.utc)
+        existing = self.store.load_pending(issue.upper()) or {}
         record = {
             "issue": issue.upper(),
             "pr_number": pr["number"],
@@ -215,13 +277,16 @@ class MergeGate:
             "sha": local_sha,
             "stage": "agent_review",
             "code_reviewed": False,
+            "review_bounces": int(existing.get("review_bounces", 0)),
+            "circuit_broken": False,
+            "fresh_session_required": False,
             "prepared_at": ts.isoformat(),
         }
         self.store.save_pending(record)
         return {"status": "prepared", "record": record}
 
     def apply_review_verdict(self, issue: str, actor_role: str, verdict: str) -> dict[str, Any]:
-        """Allow only an independent reviewer to advance agent_review -> in_review."""
+        """Allow only an independent reviewer to advance agent_review -> in_review or bounce."""
         if actor_role != "reviewer":
             raise GateBlocked(f"越权拦截：角色 {actor_role!r} 无权提交代码审结论或将任务转入 in_review")
         record = self.store.load_pending(issue.upper())
@@ -230,11 +295,74 @@ class MergeGate:
         if verdict == "approved":
             record["stage"] = "in_review"
             record["code_reviewed"] = True
+            record["review_bounces"] = 0
+            record["circuit_broken"] = False
+            record["fresh_session_required"] = False
         elif verdict == "changes_requested":
-            record["stage"] = "in_progress"
+            bounces = int(record.get("review_bounces", 0)) + 1
+            record["review_bounces"] = bounces
             record["code_reviewed"] = False
+            if self.max_review_bounces > 0 and bounces > self.max_review_bounces:
+                record["stage"] = "needs_human"
+                record["circuit_broken"] = True
+                record["fresh_session_required"] = False
+            else:
+                record["stage"] = "in_progress"
+                record["circuit_broken"] = False
+                record["fresh_session_required"] = True
         else:
             raise GateBlocked(f"非法审阅结论：{verdict!r}")
+        self.store.save_pending(record)
+        return record
+
+    def reset_review_bounces(self, issue: str) -> dict[str, Any]:
+        """Reset review bounce counter and circuit breaker after human intervention."""
+        record = self.store.load_pending(issue.upper())
+        if not record:
+            raise GateBlocked(f"任务 {issue} 没有待处理的 pending 记录")
+        record["review_bounces"] = 0
+        record["circuit_broken"] = False
+        if record.get("stage") == "needs_human":
+            record["stage"] = "in_progress"
+            record["fresh_session_required"] = True
+        self.store.save_pending(record)
+        return record
+
+    def skip_review_to_in_review(
+        self,
+        issue: str,
+        pr_fetcher: Callable[[], dict[str, Any]],
+        *,
+        skip_review_granted_by_human: bool,
+        latest_state_recheck_fn: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Fast-track a prepared PR to `in_review` only when explicitly authorized by human."""
+        if not skip_review_granted_by_human:
+            raise GateBlocked("越权拦截：未获得人类显式授予的「免审」授权，禁止跳过独立代码审")
+
+        key = issue.upper()
+        record = self.store.load_pending(key)
+        if not record:
+            raise GateBlocked(f"任务 {key} 缺少待验收的 prepare 记录，免审绝不可跳过 gate prepare")
+
+        pr = pr_fetcher()
+        if pr.get("state") != "OPEN":
+            raise GateBlocked(f"PR #{record['pr_number']} 当前非 OPEN 状态（{pr.get('state')}），拒绝免审直通")
+        if pr.get("head_sha") != record["sha"]:
+            raise GateBlocked("当前 PR head_sha 与最近一次 prepare 记录不一致，请重新运行 prepare")
+
+        if latest_state_recheck_fn is not None:
+            latest = latest_state_recheck_fn()
+            if not isinstance(latest, dict) or not latest.get("skip_review_granted_by_human"):
+                raise GateBlocked("写入前二次复核发现「免审」授权已被撤销，安全拦截直通")
+            if latest.get("cancelled") or latest.get("status") in {"cancelled", "done"}:
+                raise GateBlocked("写入前二次复核发现任务已取消或已关闭，安全拦截直通")
+
+        record["stage"] = "in_review"
+        record["code_reviewed"] = False  # Honestly clear any stale code_reviewed mark
+        record["skip_review"] = True
+        record["circuit_broken"] = False
+        record["fresh_session_required"] = False
         self.store.save_pending(record)
         return record
 

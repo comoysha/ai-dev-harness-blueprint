@@ -124,6 +124,24 @@
     "method": "squash",
     "require_human_confirm": true
   },
+  "hooks": {
+    "protect_main_checkout": true,
+    "protected_paths": [
+      "deploy/prod/",
+      "config/*.secrets.json"
+    ],
+    "post_edit": [
+      {
+        "match": "*.py",
+        "command": ["ruff", "check", "{file}"]
+      },
+      {
+        "match": "apps/web/**/*.{ts,tsx}",
+        "command": ["pnpm", "exec", "oxlint", "{file}"]
+      }
+    ],
+    "post_edit_timeout": 5
+  },
   "release": {
     "schedule": {
       "mode": "daily",
