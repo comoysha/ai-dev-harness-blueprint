@@ -1,0 +1,6 @@
+{
+  "base_branch": "main",
+  "merge": {
+    "checks": "python3 -m json.tool dev-platform.json >/dev/null && python3 -m json.tool examples/project-manifest.example.json >/dev/null && for d in reference/*/; do python3 -m unittest discover -s \"$d\" -v || exit 1; done"
+  }
+}
