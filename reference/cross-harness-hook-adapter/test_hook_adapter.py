@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from pathlib import Path
 import subprocess
@@ -14,9 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hook_adapter import (  # noqa: E402
     GuardDecision,
     HookInstaller,
+    NormalizedEvent,
     dispatch_hook,
     encode_response,
+    evaluate_task_poll,
     parse_apply_patch,
+    record_hook_telemetry,
 )
 
 
@@ -93,13 +97,15 @@ class HookAdapterTests(unittest.TestCase):
         self.assertIn("bad json", json.loads(a_post_warn.stdout)["overwriteResult"])
 
     def test_apply_patch_parser_and_plus_only_secret_scanning(self) -> None:
+        fake_aws = "AKIA" + "1234567890ABCDEF"
+        fake_ghp = "ghp_" + "1234567890abcdefghij123456"
         patch = "\n".join(
             [
                 "*** Begin Patch",
                 "*** Update File: app/config.py",
                 "@@ -1,3 +1,3 @@",
-                "-OLD_KEY = 'AKIA1234567890ABCDEF'",
-                " CONTEXT = 'ghp_1234567890abcdefghij123456'",
+                f"-OLD_KEY = '{fake_aws}'",
+                f" CONTEXT = '{fake_ghp}'",
                 "+SAFE_KEY = os.getenv('APP_KEY')",
                 "*** Add File: app/new_mod.py",
                 "+def hello():",
@@ -126,7 +132,7 @@ class HookAdapterTests(unittest.TestCase):
                 [
                     "*** Begin Patch",
                     "*** Update File: app/config.py",
-                    "+AWS_KEY = 'AKIA1234567890ABCDEF'",
+                    f"+AWS_KEY = '{fake_aws}'",
                     "*** End Patch",
                 ]
             )
@@ -144,7 +150,7 @@ class HookAdapterTests(unittest.TestCase):
                     "*** Begin Patch",
                     "*** Update File: tests/test_scanner.py",
                     "+# HOOK_ALLOW_SECRET: unit-test-fixture",
-                    "+SAMPLE = 'AKIA1234567890ABCDEF'",
+                    f"+SAMPLE = '{fake_aws}'",
                     "*** End Patch",
                 ]
             )
@@ -403,6 +409,190 @@ class HookAdapterTests(unittest.TestCase):
             self.assertEqual(after_codex["hooks"]["PostToolUse"], [{"command": "host-custom-post"}])
             self.assertFalse(installer.status(agy_cfg)["installed"])
             self.assertEqual(installer.status(agy_cfg)["foreign_count"], 2)
+
+    def test_task_poll_cooldown_runs_before_repo_lookup_and_prunes_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "task-poll-state.json"
+            stats_path = Path(td) / "hooks-stats.json"
+            non_git_dir = Path(td) / "ephemeral-runner"
+            non_git_dir.mkdir()
+            today = dt.date(2026, 12, 21)
+
+            poll_payload = {
+                "conversation_id": "conv-1",
+                "tool_name": "manage_task",
+                "tool_input": {"Action": "status", "TaskId": "task-a"},
+                "cwd": str(non_git_dir),
+            }
+
+            # First poll in non-Git ephemeral directory is allowed
+            r1 = dispatch_hook(
+                "agy",
+                "PreToolUse",
+                poll_payload,
+                task_poll_state_path=state_path,
+                task_poll_cooldown_seconds=60.0,
+                stats_path=stats_path,
+                now=1000.0,
+                today=today,
+            )
+            self.assertEqual((r1.exit_code, r1.stdout), (0, ""))
+
+            # Second poll within 60s in non-Git directory is DENIED with corrective message
+            r2 = dispatch_hook(
+                "agy",
+                "PreToolUse",
+                poll_payload,
+                task_poll_state_path=state_path,
+                task_poll_cooldown_seconds=60.0,
+                stats_path=stats_path,
+                now=1015.0,
+                today=today,
+            )
+            denied = json.loads(r2.stdout)
+            self.assertEqual(denied["decision"], "deny")
+            self.assertIn("<SYSTEM_MESSAGE>", denied["reason"])
+            self.assertIn("45s", denied["reason"])
+
+            # Control actions (kill / send_input) always bypass cooldown immediately
+            for action in ("kill", "send_input"):
+                ctrl = dispatch_hook(
+                    "agy",
+                    "PreToolUse",
+                    {
+                        "conversation_id": "conv-1",
+                        "tool_name": "manage_task",
+                        "tool_input": {"Action": action, "TaskId": "task-a"},
+                        "cwd": str(non_git_dir),
+                    },
+                    task_poll_state_path=state_path,
+                    task_poll_cooldown_seconds=60.0,
+                    now=1016.0,
+                )
+                self.assertEqual((ctrl.exit_code, ctrl.stdout), (0, ""), msg=f"{action} must always pass")
+
+            # After 60s expires, polling succeeds again and stale entries are pruned
+            state_data = json.loads(state_path.read_text(encoding="utf-8"))
+            state_data["old-conv:old-task"] = 10.0
+            state_path.write_text(json.dumps(state_data), encoding="utf-8")
+
+            d_after = evaluate_task_poll(
+                NormalizedEvent(
+                    event="PreToolUse",
+                    tool_name="manage_task",
+                    conversation_id="conv-1",
+                    task_id="task-a",
+                    task_action="status",
+                ),
+                state_path=state_path,
+                cooldown_seconds=60.0,
+                ttl_seconds=300.0,
+                now=1061.0,
+            )
+            self.assertTrue(d_after.allow)
+            updated = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertNotIn("old-conv:old-task", updated)
+            self.assertIn("conv-1:task-a", updated)
+
+            # Corrupt state file fails open
+            state_path.write_text("{not-json", encoding="utf-8")
+            self.assertTrue(
+                evaluate_task_poll(
+                    NormalizedEvent(
+                        event="PreToolUse",
+                        tool_name="manage_task",
+                        conversation_id="conv-1",
+                        task_id="task-a",
+                        task_action="list",
+                    ),
+                    state_path=state_path,
+                    now=1062.0,
+                ).allow
+            )
+
+            # Telemetry recorded allow + block counts
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            self.assertEqual(stats["2026-12-21"]["allow"], 1)
+            self.assertEqual(stats["2026-12-21"]["block"], 1)
+            self.assertEqual(stats["2026-12-21"]["by_harness"]["agy"], 2)
+
+    def test_rolling_30_day_hook_telemetry_and_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stats_path = Path(td) / "hooks-stats.json"
+            base_day = dt.date(2026, 12, 21)
+
+            # Seed an expired entry (35 days ago) and a retained entry (29 days ago)
+            seed = {
+                (base_day - dt.timedelta(days=35)).isoformat(): {
+                    "allow": 9,
+                    "block": 1,
+                    "skip_missing_tool": 0,
+                    "by_harness": {},
+                    "by_event": {},
+                    "missing_tools": {},
+                },
+                (base_day - dt.timedelta(days=29)).isoformat(): {
+                    "allow": 2,
+                    "block": 0,
+                    "skip_missing_tool": 0,
+                    "by_harness": {},
+                    "by_event": {},
+                    "missing_tools": {},
+                },
+            }
+            stats_path.write_text(json.dumps(seed), encoding="utf-8")
+
+            self.assertTrue(
+                record_hook_telemetry(
+                    stats_path,
+                    outcome="skip_missing_tool",
+                    protocol="codex",
+                    event="PostToolUse",
+                    missing_tool="ruff",
+                    today=base_day,
+                    retention_days=30,
+                )
+            )
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            self.assertNotIn((base_day - dt.timedelta(days=35)).isoformat(), stats)
+            self.assertIn((base_day - dt.timedelta(days=29)).isoformat(), stats)
+            cur = stats[base_day.isoformat()]
+            self.assertEqual(cur["skip_missing_tool"], 1)
+            self.assertEqual(cur["missing_tools"]["ruff"], 1)
+            self.assertEqual(cur["by_harness"]["codex"], 1)
+            self.assertEqual(cur["by_event"]["PostToolUse"], 1)
+
+            # Dispatch integration: missing post_edit tool records skip_missing_tool
+            wt = _init_managed_repo(Path(td) / "wt-telemetry", as_worktree=True)
+            py_file = wt / "src" / "clean.py"
+            py_file.parent.mkdir(parents=True, exist_ok=True)
+            py_file.write_text("x = 1\n", encoding="utf-8")
+
+            def _missing(_cmd: list[str], _cwd: Path, _timeout: float) -> tuple[int, str, str]:
+                raise FileNotFoundError("fake-linter")
+
+            dispatch_hook(
+                "codex",
+                "PostToolUse",
+                {"tool_name": "write_file", "tool_input": {"file_path": str(py_file)}},
+                runner=_missing,
+                stats_path=stats_path,
+                today=base_day,
+            )
+            stats2 = json.loads(stats_path.read_text(encoding="utf-8"))
+            self.assertEqual(stats2[base_day.isoformat()]["skip_missing_tool"], 2)
+            self.assertEqual(stats2[base_day.isoformat()]["missing_tools"]["fake-linter"], 1)
+
+            # Pointing stats_path at a directory simulates write error -> Fail-Open returns False
+            self.assertFalse(
+                record_hook_telemetry(
+                    Path(td),
+                    outcome="allow",
+                    protocol="agy",
+                    event="PreToolUse",
+                    today=base_day,
+                )
+            )
 
 
 if __name__ == "__main__":

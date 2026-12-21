@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+import datetime as dt
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import time
 from typing import Any, Callable
 
 
@@ -40,6 +43,9 @@ class NormalizedEvent:
     command: str = ""
     cwd: str = ""
     raw_result: str = ""
+    conversation_id: str = ""
+    task_id: str = ""
+    task_action: str = ""
 
 
 @dataclass(frozen=True)
@@ -233,6 +239,150 @@ _WRITE_TOOLS = frozenset(
 )
 
 _SHELL_TOOLS = frozenset({"run_command", "shell", "bash", "Bash", "exec_command"})
+_TASK_POLL_ACTIONS = frozenset({"status", "list"})
+_DEFAULT_TASK_POLL_COOLDOWN_SECONDS = 60.0
+_DEFAULT_TASK_POLL_TTL_SECONDS = 3600.0
+_DEFAULT_TELEMETRY_RETENTION_DAYS = 30
+
+
+def _atomic_write_json_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def evaluate_task_poll(
+    event: NormalizedEvent,
+    *,
+    state_path: Path,
+    cooldown_seconds: float = _DEFAULT_TASK_POLL_COOLDOWN_SECONDS,
+    ttl_seconds: float = _DEFAULT_TASK_POLL_TTL_SECONDS,
+    now: float | None = None,
+) -> GuardDecision:
+    """Rate-limit repeated background task status/list polling across all directories.
+
+    - Keyed by `(conversation_id, task_id)`.
+    - Control actions (`kill`, `send_input`, etc.) always pass through immediately.
+    - Expired records are pruned atomically on each write.
+    - I/O or JSON errors strictly Fail-Open so hooks never brick task control.
+    """
+    if event.tool_name != "manage_task":
+        return GuardDecision(allow=True)
+    action = event.task_action.strip().lower()
+    if action not in _TASK_POLL_ACTIONS:
+        return GuardDecision(allow=True)
+
+    cur_ts = float(now if now is not None else time.time())
+    conv = event.conversation_id.strip() or "__default__"
+    task_key = event.task_id.strip() or "__list__"
+    bucket_key = f"{conv}:{task_key}"
+    max_age = max(float(ttl_seconds), float(cooldown_seconds) * 2.0)
+
+    try:
+        raw_state: dict[str, Any] = {}
+        if state_path.is_file():
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_state = loaded
+
+        pruned: dict[str, float] = {}
+        for k, v in raw_state.items():
+            try:
+                ts_val = float(v)
+            except (TypeError, ValueError):
+                continue
+            if (cur_ts - ts_val) < max_age:
+                pruned[str(k)] = ts_val
+
+        last_ts = pruned.get(bucket_key)
+        if last_ts is not None:
+            elapsed = cur_ts - last_ts
+            if 0 <= elapsed < cooldown_seconds:
+                remaining = max(1, int(math.ceil(cooldown_seconds - elapsed)))
+                return GuardDecision(
+                    allow=False,
+                    reason=(
+                        f"后台任务轮询冷却中（剩余约 {remaining}s）："
+                        "请立即结束当前回合等待 <SYSTEM_MESSAGE> 事件唤醒，"
+                        "严禁绕路读任务日志或 sleep 空等。"
+                    ),
+                )
+
+        pruned[bucket_key] = cur_ts
+        _atomic_write_json_file(state_path, pruned)
+        return GuardDecision(allow=True)
+    except Exception:  # noqa: BLE001 — Fail-Open invariant
+        return GuardDecision(allow=True)
+
+
+def record_hook_telemetry(
+    stats_path: Path,
+    *,
+    outcome: str,
+    protocol: str,
+    event: str,
+    missing_tool: str | None = None,
+    today: dt.date | None = None,
+    retention_days: int = _DEFAULT_TELEMETRY_RETENTION_DAYS,
+) -> bool:
+    """Atomically update rolling N-day hook observability stats (`hooks-stats.json`).
+
+    Strictly Fail-Open: returns False on unexpected read/write errors without raising.
+    """
+    norm_outcome = outcome if outcome in {"allow", "block", "skip_missing_tool"} else "allow"
+    cur_date = today or dt.date.today()
+    day_key = cur_date.isoformat()
+
+    try:
+        data: dict[str, Any] = {}
+        if stats_path.is_file():
+            loaded = json.loads(stats_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+
+        # Prune date buckets older than retention_days
+        cleaned: dict[str, Any] = {}
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                parsed = dt.date.fromisoformat(str(k))
+            except ValueError:
+                continue
+            if (cur_date - parsed).days < max(1, retention_days):
+                cleaned[str(k)] = v
+
+        bucket = cleaned.setdefault(
+            day_key,
+            {
+                "allow": 0,
+                "block": 0,
+                "skip_missing_tool": 0,
+                "by_harness": {},
+                "by_event": {},
+                "missing_tools": {},
+            },
+        )
+        bucket[norm_outcome] = int(bucket.get(norm_outcome, 0)) + 1
+
+        by_harness = bucket.setdefault("by_harness", {})
+        if isinstance(by_harness, dict):
+            by_harness[protocol] = int(by_harness.get(protocol, 0)) + 1
+
+        by_event = bucket.setdefault("by_event", {})
+        if isinstance(by_event, dict):
+            by_event[event] = int(by_event.get(event, 0)) + 1
+
+        if missing_tool:
+            missing_tools = bucket.setdefault("missing_tools", {})
+            if isinstance(missing_tools, dict):
+                missing_tools[missing_tool] = int(missing_tools.get(missing_tool, 0)) + 1
+
+        _atomic_write_json_file(stats_path, cleaned)
+        return True
+    except Exception:  # noqa: BLE001 — Telemetry must never block normal coding
+        return False
 
 
 def _rel_posix(path_str: str, repo_root: Path, cwd: str) -> str:
@@ -494,6 +644,7 @@ def _run_declared_post_edit(
     repo_root: Path,
     hooks_cfg: dict[str, Any],
     runner: CommandRunner,
+    missing_tools_sink: list[str] | None = None,
 ) -> list[str]:
     """Execute manifest-declared `hooks.post_edit` single-file fast checks with bounded timeout."""
     rules = hooks_cfg.get("post_edit") or []
@@ -532,7 +683,9 @@ def _run_declared_post_edit(
         try:
             rc, out, err = runner(cmd, repo_root, timeout)
         except FileNotFoundError:
-            # Tool missing on host -> silently skip (Fail-Open)
+            # Tool missing on host -> silently skip (Fail-Open) and optionally record telemetry
+            if missing_tools_sink is not None:
+                missing_tools_sink.append(cmd[0])
             continue
         except subprocess.TimeoutExpired:
             issues.append(f"post_edit 快检超时（>{int(timeout)}s）: {' '.join(cmd)}")
@@ -551,6 +704,7 @@ def evaluate_post_tool_use(
     repo_root: Path,
     manifest: dict[str, Any],
     runner: CommandRunner = _default_subprocess_runner,
+    missing_tools_sink: list[str] | None = None,
 ) -> GuardDecision:
     """Run PostToolUse built-in syntax/conflict checks and manifest `hooks.post_edit`."""
     hooks_cfg = manifest.get("hooks") or {}
@@ -568,7 +722,9 @@ def evaluate_post_tool_use(
             p = (base / p).resolve()
         advisories.extend(_check_single_file_builtin(p))
         if p.is_file():
-            advisories.extend(_run_declared_post_edit(p, repo_root, hooks_cfg, runner))
+            advisories.extend(
+                _run_declared_post_edit(p, repo_root, hooks_cfg, runner, missing_tools_sink=missing_tools_sink)
+            )
 
     if advisories:
         return GuardDecision(allow=False, reason="\n".join(advisories), advisories=tuple(advisories))
@@ -616,6 +772,9 @@ def decode_event(protocol: str, event: str, payload: dict[str, Any], cwd: str = 
 
     command = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
     raw_result = str(payload.get("tool_result") or payload.get("result") or "")
+    conversation_id = str(payload.get("conversation_id") or payload.get("session_id") or "")
+    task_id = str(tool_input.get("TaskId") or tool_input.get("task_id") or "")
+    task_action = str(tool_input.get("Action") or tool_input.get("action") or "")
 
     return NormalizedEvent(
         event=event,
@@ -626,6 +785,9 @@ def decode_event(protocol: str, event: str, payload: dict[str, Any], cwd: str = 
         command=command,
         cwd=eff_cwd,
         raw_result=raw_result,
+        conversation_id=conversation_id,
+        task_id=task_id,
+        task_action=task_action,
     )
 
 
@@ -681,10 +843,40 @@ def dispatch_hook(
     post_evaluator: Callable[
         [NormalizedEvent, Path, dict[str, Any], CommandRunner], GuardDecision
     ] = evaluate_post_tool_use,
+    *,
+    task_poll_state_path: Path | None = None,
+    task_poll_cooldown_seconds: float = _DEFAULT_TASK_POLL_COOLDOWN_SECONDS,
+    stats_path: Path | None = None,
+    now: float | None = None,
+    today: dt.date | None = None,
 ) -> HookResponse:
-    """Route a hook event to the pure guard engine; strictly Fail-Open on unexpected errors."""
+    """Route a hook event to the pure guard engine; strictly Fail-Open on unexpected errors.
+
+    Task-poll 60s cooldown runs BEFORE `resolve_managed_repo` so non-Git ephemeral
+    runner directories are equally protected against polling storms.
+    """
     try:
         norm = decode_event(protocol, event, payload, cwd=cwd)
+
+        # Pre-repo check: anti-polling cooldown covers non-Git temporary runner directories
+        if event == "PreToolUse" and task_poll_state_path is not None:
+            poll_decision = evaluate_task_poll(
+                norm,
+                state_path=task_poll_state_path,
+                cooldown_seconds=task_poll_cooldown_seconds,
+                now=now,
+            )
+            if not poll_decision.allow:
+                if stats_path is not None:
+                    record_hook_telemetry(
+                        stats_path,
+                        outcome="block",
+                        protocol=protocol,
+                        event=event,
+                        today=today,
+                    )
+                return encode_response(protocol, event, poll_decision)
+
         paths_for_lookup = list(norm.target_paths)
         if norm.patch_text:
             for change in parse_apply_patch(norm.patch_text):
@@ -697,14 +889,52 @@ def dispatch_hook(
             manifest_name=manifest_name,
         )
         if repo_root is None or manifest is None:
+            if stats_path is not None:
+                record_hook_telemetry(
+                    stats_path,
+                    outcome="allow",
+                    protocol=protocol,
+                    event=event,
+                    today=today,
+                )
             return encode_response(protocol, event, GuardDecision(allow=True))
 
+        missing_tools: list[str] = []
         if event == "PreToolUse":
             decision = pre_evaluator(norm, repo_root, manifest)
         elif event == "PostToolUse":
-            decision = post_evaluator(norm, repo_root, manifest, runner)
+            if post_evaluator is evaluate_post_tool_use:
+                decision = evaluate_post_tool_use(
+                    norm,
+                    repo_root,
+                    manifest,
+                    runner,
+                    missing_tools_sink=missing_tools,
+                )
+            else:
+                decision = post_evaluator(norm, repo_root, manifest, runner)
         else:
             decision = GuardDecision(allow=True)
+
+        if stats_path is not None:
+            if missing_tools:
+                for tool_name in missing_tools:
+                    record_hook_telemetry(
+                        stats_path,
+                        outcome="skip_missing_tool",
+                        protocol=protocol,
+                        event=event,
+                        missing_tool=tool_name,
+                        today=today,
+                    )
+            else:
+                record_hook_telemetry(
+                    stats_path,
+                    outcome="allow" if decision.allow else "block",
+                    protocol=protocol,
+                    event=event,
+                    today=today,
+                )
         return encode_response(protocol, event, decision)
     except Exception:  # noqa: BLE001 — Build-time hook dispatcher is strictly Fail-Open
         if protocol in {"codex", "agy"} and event in {"PreToolUse", "PostToolUse"}:
