@@ -114,3 +114,9 @@ for d in reference/*/; do
   python3 -m unittest discover -s "$d" -v || exit 1
 done
 ```
+
+---
+
+## 开源协议
+
+MIT License — 详见 [LICENSE](LICENSE)。
