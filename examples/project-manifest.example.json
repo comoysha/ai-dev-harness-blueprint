@@ -142,6 +142,46 @@
     ],
     "post_edit_timeout": 5
   },
+  "web_acceptance": {
+    "url_path": "/",
+    "viewport": {
+      "width": 1280,
+      "height": 800
+    },
+    "health_path": "/healthz",
+    "start_detached": true
+  },
+  "build_pool": {
+    "schedule_mode": "auto",
+    "cooldown_seconds": 900,
+    "nodes": [
+      {
+        "id": "node-fast",
+        "transport": "ssh",
+        "ssh_target": "node-fast-ssh",
+        "capabilities": ["ios", "android"],
+        "min_free_mb": 4096
+      },
+      {
+        "id": "node-mac",
+        "transport": "local",
+        "capabilities": ["ios"],
+        "min_free_mb": 2048
+      }
+    ],
+    "recipes": {
+      "production-ipa": {
+        "platform": "ios",
+        "shared_cache": true,
+        "approved_inputs_file": "config/build-inputs.allowlist.json"
+      },
+      "production-apk": {
+        "platform": "android",
+        "shared_cache": true,
+        "approved_inputs_file": "config/build-inputs.allowlist.json"
+      }
+    }
+  },
   "release": {
     "schedule": {
       "mode": "daily",

@@ -19,6 +19,7 @@ from merge_gate import (  # noqa: E402
     format_parent_handoffs,
     is_exact_confirm_phrase,
     parse_fixes_issue,
+    route_ui_test_platform,
 )
 
 
@@ -404,6 +405,93 @@ class MergeGateTests(unittest.TestCase):
         for block in out.split("\n\n"):
             body = block.split("\n", 1)[1]
             self.assertLessEqual(len(body), 40)
+
+    def test_agent_test_single_platform_routing_and_three_state_verdicts(self) -> None:
+        # Routing: single platform ok, pure backend returns None, mixed iOS+Web blocked
+        self.assertEqual(route_ui_test_platform(["apps/web/src/App.tsx", "README.md"]), "web")
+        self.assertEqual(route_ui_test_platform(["apps/ios/Views/HomeView.swift"]), "ios")
+        self.assertIsNone(route_ui_test_platform(["services/api/main.py", "docs/arch.md"]))
+        with self.assertRaises(GateBlocked):
+            route_ui_test_platform(["apps/web/src/App.tsx", "apps/ios/App.swift"])
+
+        sha = "9" * 40
+        with tempfile.TemporaryDirectory() as td:
+            store = PendingStore(Path(td))
+            gate = MergeGate(
+                store,
+                owner_tracker_id="human-1",
+                owner_github_login="alice",
+                max_test_bounces=2,
+            )
+
+            # 1. agent_review remains strictly two-state (rejects handoff_human)
+            gate.prepare("ISSUE-60", self._base_pr(sha, body="Fixes ISSUE-60"), self._base_wt(sha), lambda: True)
+            with self.assertRaises(GateBlocked):
+                gate.apply_review_verdict("ISSUE-60", actor_role="reviewer", verdict="handoff_human")
+
+            # Invalid / dual platform rejected on review -> test transition
+            with self.assertRaises(GateBlocked):
+                gate.apply_review_verdict(
+                    "ISSUE-60", actor_role="reviewer", verdict="approved", ui_test_platform="ios,web"
+                )
+
+            # Approved with single target platform routes to agent_test
+            staged = gate.apply_review_verdict(
+                "ISSUE-60", actor_role="reviewer", verdict="approved", ui_test_platform="web"
+            )
+            self.assertEqual(staged["stage"], "agent_test")
+            self.assertEqual(staged["test_platform"], "web")
+
+            # Non-tester role & wrong platform blocked
+            with self.assertRaises(GateBlocked):
+                gate.apply_test_verdict("ISSUE-60", actor_role="reviewer", verdict="approved", platform="web")
+            with self.assertRaises(GateBlocked):
+                gate.apply_test_verdict("ISSUE-60", actor_role="tester", verdict="approved", platform="ios")
+
+            # approved -> in_review with platform recorded as passed
+            passed = gate.apply_test_verdict("ISSUE-60", actor_role="tester", verdict="approved", platform="web")
+            self.assertEqual(passed["stage"], "in_review")
+            self.assertEqual(passed["test_passed_platforms"], ["web"])
+            self.assertFalse(passed["needs_human_test"])
+
+            # 2. handoff_human -> in_review with needs_human_test=True and NO fake-green pass mark
+            gate.prepare("ISSUE-61", self._base_pr(sha, body="Fixes ISSUE-61"), self._base_wt(sha), lambda: True)
+            gate.apply_review_verdict("ISSUE-61", actor_role="reviewer", verdict="approved", ui_test_platform="ios")
+            handoff = gate.apply_test_verdict(
+                "ISSUE-61",
+                actor_role="tester",
+                verdict="handoff_human",
+                platform="ios",
+                reason="仅涉及系统支付真机弹窗，无法自动化实测",
+            )
+            self.assertEqual(handoff["stage"], "in_review")
+            self.assertTrue(handoff["needs_human_test"])
+            self.assertEqual(handoff["test_passed_platforms"], [])
+
+            # 3. changes_requested increments test_bounces and trips circuit breaker on 3rd bounce
+            gate.prepare("ISSUE-62", self._base_pr(sha, body="Fixes ISSUE-62"), self._base_wt(sha), lambda: True)
+            for expected_bounce in (1, 2):
+                gate.apply_review_verdict("ISSUE-62", actor_role="reviewer", verdict="approved", ui_test_platform="web")
+                res = gate.apply_test_verdict("ISSUE-62", actor_role="tester", verdict="changes_requested", platform="web")
+                self.assertEqual(res["stage"], "in_progress")
+                self.assertEqual(res["test_bounces"], expected_bounce)
+                self.assertFalse(res["code_reviewed"])
+                self.assertTrue(res["fresh_session_required"])
+                self.assertFalse(res["test_circuit_broken"])
+                # Re-prepare persists test_bounces across rework rounds
+                prep = gate.prepare("ISSUE-62", self._base_pr(sha, body="Fixes ISSUE-62"), self._base_wt(sha), lambda: True)
+                self.assertEqual(prep["record"]["test_bounces"], expected_bounce)
+
+            gate.apply_review_verdict("ISSUE-62", actor_role="reviewer", verdict="approved", ui_test_platform="web")
+            tripped = gate.apply_test_verdict("ISSUE-62", actor_role="tester", verdict="changes_requested", platform="web")
+            self.assertEqual(tripped["stage"], "needs_human")
+            self.assertEqual(tripped["test_bounces"], 3)
+            self.assertTrue(tripped["test_circuit_broken"])
+
+            reset = gate.reset_test_bounces("ISSUE-62")
+            self.assertEqual(reset["stage"], "in_progress")
+            self.assertEqual(reset["test_bounces"], 0)
+            self.assertFalse(reset["test_circuit_broken"])
 
 
 if __name__ == "__main__":

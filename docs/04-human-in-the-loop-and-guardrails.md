@@ -1,22 +1,23 @@
-# 04 · 人机协同护栏：三权分立、注意力优先与断网持久恢复
+# 04 · 人机协同护栏：四段式流水线、注意力优先与断网持久恢复
 
 让 AI Agent 高并发写代码并不难，难的是**如何不让失控的 Agent 把不该合的代码合进主分支，也不让高频提问把人类拖进无休止的上下文切换**。
 
 本章梳理人机协同层的三套确定性护栏：
-1. **三权分立合并闸（Separation of Powers Merge Gate）**
+1. **四段式人机协同流水线与合并闸（Four-Stage Separation of Powers）**
 2. **人类注意力优先协议（Attention-First Protocol）**
 3. **断网持久恢复与硬件租约（Resilient Network & Device Leases）**
 
 ---
 
-## 一、三权分立合并闸
+## 一、四段式人机协同流水线与合并闸
 
-只靠 Prompt 告诫 Agent “千万别自己合并代码”在高压并发或上下文截断下是不可靠的。本蓝图把「准备交付」「代码审阅」「最终拍板合并」三项权力拆给三个互不越权的角色，并由合并闸程序做硬拦截（参考实现见 [`reference/merge-gate/`](../reference/merge-gate/)）：
+只靠 Prompt 告诫 Agent “千万别自己合并代码”在高压并发或上下文截断下是不可靠的。随着独立 UI 自动化测试专员（`agent_test`）的加入，本蓝图从早期的三权分立升级为**四段式人机协同流水线**，将「准备交付」「代码审阅」「单端增量 UI 实测」「最终拍板合并」四项权力拆给互不越权的角色，并由合并闸程序做硬拦截（参考实现见 [`reference/merge-gate/`](../reference/merge-gate/)）：
 
 | 角色 | 唯一可执掌动作 | 状态流转权 | 明确被程序拦截的动作 |
 |---|---|---|---|
-| **开发 Agent** | 写代码、跑相关测试、执行 `gate prepare` | `in_progress` → `agent_review`（以及提问挂起） | 严禁把状态改成 `in_review` 或「测试通过」；严禁伪造代码审标记；严禁执行 `gate confirm` 合并主线 |
-| **独立代码审（Code Reviewer）** | 审阅 Diff、提交或退回结构化评审结论 | `agent_review` → `in_progress`（打回）或 `in_review`（由桥接器代转） | 只给审阅结论（`approved` / `changes_requested`），不直接修改业务代码，也不具备合并确认权 |
+| **开发 Agent** | 写代码、跑相关测试、执行 `gate prepare` | `in_progress` → `agent_review`（以及提问挂起） | 严禁把状态改成 `in_review` 或「测试通过」；严禁伪造审阅/测试标记；严禁执行 `gate confirm` 合并主线 |
+| **独立代码审（Code Reviewer）** | 审阅 Diff、提交**严格二态**结论（`approved` / `changes_requested`） | `agent_review` → `in_progress`（打回）、`agent_test`（涉及前端/移动端变更时）或 `in_review`（纯后端/文档） | 严禁提交 `handoff_human`；不直接修改业务代码，也不具备合并确认权 |
+| **单端增量 UI 测试专员（`agent_test`）** | 仅针对单一目标端（`ios` 或 `web`）执行可测性分诊、增量 UI 断言与截图看图裁决，输出**三态**结论 | `agent_test` → `in_progress`（打回）、`in_review`（`approved` 或 `handoff_human` 挂 `needs_human_test` 警示） | 严禁同 run 双端混测；严禁在无法自动化实测时伪造通过标记（防假绿）；不修改业务代码 |
 | **人类 Owner** | 验收后把任务改为「测试通过」、在 PR 发精确口令、或真实终端交互确认 | `in_review` → 触发 `gate confirm` → `done` | 无（唯一拥有主线合并确认权的主体） |
 
 ### 1. `prepare` 的职责边界
@@ -61,7 +62,29 @@
    - 对于文档微调、配置同步等人类明确评估为低风险的任务，允许**人类 Owner 本人**打上「免审」标签开启快通道；任何开发或审阅 Agent 严禁自行添加或移除该标签；
    - **双路径兜底与诚实标记**：开发侧与桥接侧均校验 `skip_review_granted_by_human=True`、`pending` 记录存在（绝不跳过 `gate prepare`）、PR `head_sha` 与 `prepare` 版本一致、以及写入前最新状态二次复核（防并发撤标或任务取消竞态）；流转至 `in_review` 时强制保持 **`code_reviewed=False`**（清掉旧轮次残留标记，绝不冒充已审），且**人类最终 `gate confirm` 永不跳过**。
 
-### 4. 长线多 Stage 批量开发（导览）
+### 4. 单端增量 UI 测试专员（`agent_test`）与防假绿体系
+
+仅靠静态代码审阅很难拦住「按钮被遮挡」「路由跳错」「浅/暗主题文字看不清」等运行时视觉与交互缺陷；而把 iOS 和 Web 塞进同一次测试会话，又会导致上下文迅速膨胀且互相干扰。底座在 `agent_review` 与 `in_review` 之间插入可选的独立测试专员节点（规则范本见 [`rules/test-agent.example.md`](../rules/test-agent.example.md)，状态机实现见 [`merge_gate.py`](../reference/merge-gate/merge_gate.py)）：
+
+1. **单 run 单端分流（硬禁 Web / iOS 同 PR）**：
+   - Plan 阶段与路由函数 `route_ui_test_platform` 双重硬禁同一张卡 / 同一个 PR 同时改动 Web 前端与 iOS 客户端（两端打包、预览与真机验收流完全不同，必须按端拆卡，有依赖时用 `--after` 串联）；
+   - 纯后端、文档与基础设施改动直接跳过 `agent_test` 进入 `in_review`；命中单一端时精准派发 `ios` 或 `web` 专员。
+2. **可测性分诊红绿灯**：
+   - 开测前先做可测性分诊：**绿灯**（本地测试台或模拟器可稳定复现与断言）正常执行增量断言；**黄灯**（部分边界依赖外部环境）只实测可自动化路径并如实注明未覆盖项；**红灯**（纯粹依赖系统支付弹窗、相机扫码、微信静默授权等真机独占能力）**跳过无效基础回归**，直接走 `handoff_human`。
+3. **三态裁决（防假绿）与独立熔断器**：
+   - **`approved`**：实测通过且截图核验无异常，记录对应端测试通过标记（`test_passed_platforms`）并流转 `in_review`；
+   - **`handoff_human`**：确认当前变更无法自动化实测，**绝不写入通过标记**（防假绿），自动挂上 `needs_human_test` 警示标签并注明原因，流转 `in_review` 交人类重点人工实测；
+   - **`changes_requested`**：发现实质 UI 或交互缺陷，累加 `test_bounces`、重置当轮 `code_reviewed` 与测试端状态并退回开发全新会话返工；连续打回超过 `max_test_bounces`（默认 `2` 次）时在第 `3` 次**触发熔断交回人类介入**。
+   - 同时硬性约束 `agent_review` **严格保持二态**，拒绝接收 `handoff_human`。
+4. **测试台脱离父进程组探活自愈**：
+   - 测试专员开测前先对测试台执行健康探活；若发现测试台已意外退出（如上一轮工具回收连带杀掉了子进程），自动以**脱离父进程组（`start_new_session=True`）**的方式拉起并确认端口就绪后再开始断言，杜绝测试工具一退出就把刚起好的热测试台一起带走。
+
+### 5. 跨卡接力（`--after`）与多供应商角色指令单真源同步
+
+- **`--after` 代码卡 + 运维卡跨卡接力**：当某个需求既涉及代码合入、又包含合入后才能执行的一次性线上/宿主机运维操作（例如更新配置或重刷运行态快照）时，拆分为「代码卡」与「运维卡（`--after <代码卡>`）」。代码卡合入主线并同步快进主库后，底座自动唤醒运维卡；运维卡首步执行 `sync_main --wait-issue <代码卡>` 确认主库到位后再运行自检，免去人工盯进度接力。
+- **多供应商角色指令单真源同步**：同一套角色规范（开发 Agent、独立代码审、UI 测试专员）可能同时驱动多个厂商的编码工具（如不同 CLI / IDE 运行时）。底座维护**唯一一份角色指令源文件**，通过同步命令幂等分发至各工具对应的规则入口，防止不同供应商的 Agent 各自演化出矛盾的流程规则。
+
+### 6. 长线多 Stage 批量开发（导览）
 
 当一批强关联子任务需要在共享集成分支（`long/issue-<n>`）上分阶段连续推进、最后集中验收一次时：
 - **子任务进长线**：在满足 4 信号复杂度标尺、子卡初始 `backlog` 防抢跑、父卡保活接力以及父卡写入 `<!-- longline-handoff -->` 交接契约门禁后，由 `gate prepare` 直接合入活跃长线；

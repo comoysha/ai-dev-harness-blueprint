@@ -18,6 +18,9 @@ FIXES_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+UI_TEST_PLATFORMS = frozenset({"ios", "web"})
+DEFAULT_IOS_PATTERNS: tuple[str, ...] = (r"^apps/ios/",)
+DEFAULT_WEB_PATTERNS: tuple[str, ...] = (r"^apps/web/",)
 
 
 class GateBlocked(RuntimeError):
@@ -26,6 +29,40 @@ class GateBlocked(RuntimeError):
     def __init__(self, message: str, fixable: bool = False) -> None:
         super().__init__(message)
         self.fixable = fixable
+
+
+def route_ui_test_platform(
+    changed_files: list[str] | tuple[str, ...],
+    *,
+    ios_patterns: tuple[str, ...] = DEFAULT_IOS_PATTERNS,
+    web_patterns: tuple[str, ...] = DEFAULT_WEB_PATTERNS,
+) -> str | None:
+    """Route a PR's changed files to a single incremental UI test platform (`ios` | `web`).
+
+    - Blocks mixed Web + iOS PRs with `GateBlocked` (must be split into separate cards/PRs).
+    - Returns `None` for pure backend/doc/infra changes so `agent_test` is not dispatched.
+    """
+    ios_res = [re.compile(pat) for pat in ios_patterns]
+    web_res = [re.compile(pat) for pat in web_patterns]
+
+    hit_ios = False
+    hit_web = False
+    for raw in changed_files:
+        norm = str(raw).strip().lstrip("./")
+        if not norm:
+            continue
+        if any(rx.search(norm) for rx in ios_res):
+            hit_ios = True
+        if any(rx.search(norm) for rx in web_res):
+            hit_web = True
+
+    if hit_ios and hit_web:
+        raise GateBlocked("单端测试路由拦截：同一 PR 同时命中 iOS 与 Web 变更，禁止双端混测，请按端拆卡")
+    if hit_ios:
+        return "ios"
+    if hit_web:
+        return "web"
+    return None
 
 
 def parse_fixes_issue(pr_body: str) -> str | None:
@@ -194,6 +231,7 @@ class MergeGate:
         confirm_status: str = "测试通过",
         confirm_phrase: str = "我测过了",
         max_review_bounces: int = 2,
+        max_test_bounces: int = 2,
     ) -> None:
         self.store = store
         self.owner_tracker_id = owner_tracker_id
@@ -201,6 +239,7 @@ class MergeGate:
         self.confirm_status = confirm_status
         self.confirm_phrase = confirm_phrase
         self.max_review_bounces = max_review_bounces
+        self.max_test_bounces = max_test_bounces
 
     def prepare(
         self,
@@ -279,29 +318,58 @@ class MergeGate:
             "code_reviewed": False,
             "review_bounces": int(existing.get("review_bounces", 0)),
             "circuit_broken": False,
+            "test_bounces": int(existing.get("test_bounces", 0)),
+            "test_circuit_broken": False,
+            "test_platform": None,
+            "test_passed_platforms": [],
+            "needs_human_test": False,
+            "test_handoff_reason": "",
             "fresh_session_required": False,
             "prepared_at": ts.isoformat(),
         }
         self.store.save_pending(record)
         return {"status": "prepared", "record": record}
 
-    def apply_review_verdict(self, issue: str, actor_role: str, verdict: str) -> dict[str, Any]:
-        """Allow only an independent reviewer to advance agent_review -> in_review or bounce."""
+    def apply_review_verdict(
+        self,
+        issue: str,
+        actor_role: str,
+        verdict: str,
+        *,
+        ui_test_platform: str | None = None,
+    ) -> dict[str, Any]:
+        """Allow only an independent reviewer to submit a strict two-state verdict.
+
+        `agent_review` accepts only `approved` or `changes_requested` (`handoff_human` is
+        reserved exclusively for `agent_test`). When `ui_test_platform` is given (`ios` or
+        `web`), `approved` routes to `agent_test` instead of directly to `in_review`.
+        """
         if actor_role != "reviewer":
             raise GateBlocked(f"越权拦截：角色 {actor_role!r} 无权提交代码审结论或将任务转入 in_review")
         record = self.store.load_pending(issue.upper())
         if not record:
             raise GateBlocked(f"任务 {issue} 没有待审阅的 prepare 记录")
         if verdict == "approved":
-            record["stage"] = "in_review"
             record["code_reviewed"] = True
             record["review_bounces"] = 0
             record["circuit_broken"] = False
             record["fresh_session_required"] = False
+            if ui_test_platform is not None:
+                plat = ui_test_platform.strip().lower()
+                if plat not in UI_TEST_PLATFORMS:
+                    raise GateBlocked(f"非法测试目标端：{ui_test_platform!r}（仅允许单个 `ios` 或 `web`）")
+                record["stage"] = "agent_test"
+                record["test_platform"] = plat
+                record["needs_human_test"] = False
+                record["test_handoff_reason"] = ""
+            else:
+                record["stage"] = "in_review"
+                record["test_platform"] = None
         elif verdict == "changes_requested":
             bounces = int(record.get("review_bounces", 0)) + 1
             record["review_bounces"] = bounces
             record["code_reviewed"] = False
+            record["test_platform"] = None
             if self.max_review_bounces > 0 and bounces > self.max_review_bounces:
                 record["stage"] = "needs_human"
                 record["circuit_broken"] = True
@@ -311,7 +379,93 @@ class MergeGate:
                 record["circuit_broken"] = False
                 record["fresh_session_required"] = True
         else:
-            raise GateBlocked(f"非法审阅结论：{verdict!r}")
+            raise GateBlocked(f"非法审阅结论：{verdict!r}（agent_review 严格保持二态 approved / changes_requested）")
+        self.store.save_pending(record)
+        return record
+
+    def apply_test_verdict(
+        self,
+        issue: str,
+        actor_role: str,
+        verdict: str,
+        *,
+        platform: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Allow only the independent UI tester to record a three-state `agent_test` verdict.
+
+        - `approved`: records platform pass label and moves `agent_test` -> `in_review`.
+        - `handoff_human`: skips invalid automated checks, sets `needs_human_test=True`
+          (never marks platform as passed — prevents fake green), and moves -> `in_review`.
+        - `changes_requested`: increments `test_bounces`, resets round review state, returns
+          to `in_progress` or trips circuit breaker at `max_test_bounces + 1`.
+        """
+        if actor_role != "tester":
+            raise GateBlocked(f"越权拦截：角色 {actor_role!r} 无权提交 UI 测试专员结论")
+        record = self.store.load_pending(issue.upper())
+        if not record:
+            raise GateBlocked(f"任务 {issue} 没有待处理的 pending 记录")
+        if record.get("stage") != "agent_test":
+            raise GateBlocked(f"任务 {issue} 当前阶段为 {record.get('stage')!r}，不在 agent_test")
+
+        assigned = str(record.get("test_platform") or "").strip().lower()
+        if assigned not in UI_TEST_PLATFORMS:
+            raise GateBlocked(f"任务 {issue} 未绑定合法的单一测试目标端：{assigned!r}")
+        if platform is not None and platform.strip().lower() != assigned:
+            raise GateBlocked(f"测试端不匹配：本轮派发端为 {assigned!r}，收到 {platform!r}")
+
+        if verdict == "approved":
+            passed = list(record.get("test_passed_platforms") or [])
+            if assigned not in passed:
+                passed.append(assigned)
+            record["test_passed_platforms"] = passed
+            record["needs_human_test"] = False
+            record["test_handoff_reason"] = ""
+            record["test_bounces"] = 0
+            record["test_circuit_broken"] = False
+            record["fresh_session_required"] = False
+            record["stage"] = "in_review"
+        elif verdict == "handoff_human":
+            # Prevent fake green: do NOT append `assigned` to `test_passed_platforms`
+            record["needs_human_test"] = True
+            record["test_handoff_reason"] = reason.strip()
+            record["test_bounces"] = 0
+            record["test_circuit_broken"] = False
+            record["fresh_session_required"] = False
+            record["stage"] = "in_review"
+        elif verdict == "changes_requested":
+            bounces = int(record.get("test_bounces", 0)) + 1
+            record["test_bounces"] = bounces
+            record["code_reviewed"] = False
+            record["test_platform"] = None
+            record["needs_human_test"] = False
+            record["test_handoff_reason"] = ""
+            if self.max_test_bounces > 0 and bounces > self.max_test_bounces:
+                record["stage"] = "needs_human"
+                record["test_circuit_broken"] = True
+                record["fresh_session_required"] = False
+            else:
+                record["stage"] = "in_progress"
+                record["test_circuit_broken"] = False
+                record["fresh_session_required"] = True
+        else:
+            raise GateBlocked(
+                f"非法测试结论：{verdict!r}（仅允许 approved / changes_requested / handoff_human）"
+            )
+
+        self.store.save_pending(record)
+        return record
+
+    def reset_test_bounces(self, issue: str) -> dict[str, Any]:
+        """Reset UI test bounce counter and circuit breaker after human intervention."""
+        record = self.store.load_pending(issue.upper())
+        if not record:
+            raise GateBlocked(f"任务 {issue} 没有待处理的 pending 记录")
+        record["test_bounces"] = 0
+        record["test_circuit_broken"] = False
+        if record.get("stage") == "needs_human":
+            record["stage"] = "in_progress"
+            record["fresh_session_required"] = True
         self.store.save_pending(record)
         return record
 

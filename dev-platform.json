@@ -1,6 +1,27 @@
 {
   "base_branch": "main",
+  "tests": {
+    "runner": "python3 -m unittest discover -s {tests} -v",
+    "pattern": "^tests/test_.*\\.py$|^reference/.*/test_.*\\.py$",
+    "always": [
+      "tests"
+    ],
+    "related": [
+      {
+        "match": "^scripts/privacy_guard\\.py$",
+        "tests": ["tests"]
+      },
+      {
+        "match": "^reference/([^/]+)/",
+        "tests": ["reference/\\1"]
+      }
+    ]
+  },
   "merge": {
-    "checks": "python3 -m json.tool dev-platform.json >/dev/null && python3 -m json.tool examples/project-manifest.example.json >/dev/null && for d in reference/*/; do python3 -m unittest discover -s \"$d\" -v || exit 1; done"
+    "checks": "python3 scripts/privacy_guard.py && python3 -m json.tool dev-platform.json >/dev/null && python3 -m json.tool examples/project-manifest.example.json >/dev/null && python3 -m unittest discover -s tests -v && for d in reference/*/; do python3 -m unittest discover -s \"$d\" -v || exit 1; done"
+  },
+  "not_needed": {
+    "testbench": "本仓库为公开架构文档与纯 Python 3 标准库参考实现，无运行时 Web/后端测试台",
+    "mobile_clients": "本仓库不包含 iOS、Android、macOS 或小程序客户端构建产物"
   }
 }
