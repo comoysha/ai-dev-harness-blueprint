@@ -18,7 +18,7 @@
     ]
   },
   "merge": {
-    "checks": "python3 scripts/privacy_guard.py && python3 -m json.tool dev-platform.json >/dev/null && python3 -m json.tool examples/project-manifest.example.json >/dev/null && python3 -m unittest discover -s tests -v && for d in reference/*/; do python3 -m unittest discover -s \"$d\" -v || exit 1; done"
+    "checks": "python3 scripts/privacy_guard.py --no-emoji README.md docs/diagrams/01-harness-overview.html docs/diagrams/02-anti-polling-and-hooks.html docs/diagrams/03-runtime-and-build-pool.html && python3 -m json.tool dev-platform.json >/dev/null && python3 -m json.tool examples/project-manifest.example.json >/dev/null && python3 -m unittest discover -s tests -v && for d in reference/*/; do python3 -m unittest discover -s \"$d\" -v || exit 1; done"
   },
   "not_needed": {
     "testbench": "本仓库为公开架构文档与纯 Python 3 标准库参考实现，无运行时 Web/后端测试台",

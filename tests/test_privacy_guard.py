@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -170,6 +171,65 @@ class PrivacyGuardTests(unittest.TestCase):
                 ["--root", str(root), "--no-runtime-user", "--no-emoji", "README.md", "docs/*.html"]
             )
             self.assertEqual(bad_rc, 1)
+
+    def test_readme_no_mermaid_no_emoji_and_valid_local_links(self) -> None:
+        readme_path = REPO_ROOT / "README.md"
+        text = readme_path.read_text(encoding="utf-8")
+
+        self.assertIsNone(
+            re.search(r"```mermaid\b", text, re.IGNORECASE),
+            "README.md 禁止使用 Mermaid 代码块，请改用 HTML 渲染的亮/暗双主题 2x PNG",
+        )
+
+        presentation_files = [
+            "README.md",
+            "docs/diagrams/01-harness-overview.html",
+            "docs/diagrams/02-anti-polling-and-hooks.html",
+            "docs/diagrams/03-runtime-and-build-pool.html",
+        ]
+        for rel in presentation_files:
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"缺少展示文件: {rel}")
+
+        emoji_findings = privacy_guard.scan_no_emoji(REPO_ROOT, presentation_files)
+        self.assertEqual(emoji_findings, [], f"检测到禁止的 Emoji: {emoji_findings}")
+
+        # Strip fenced code blocks before checking Markdown links to avoid false matches
+        prose = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+
+        # Markdown links: [text](target)
+        targets: list[str] = []
+        for match in re.finditer(r"!?\[[^\]]*\]\(([^)\s]+)\)", prose):
+            targets.append(match.group(1))
+        # HTML <img src="..."> and <source srcset="...">
+        for match in re.finditer(r'\b(?:src|srcset)=["\']([^"\']+)["\']', prose):
+            targets.append(match.group(1))
+
+        self.assertGreater(len(targets), 20, "README.md 本地相对链接/图片引用数量异常偏少")
+
+        missing: list[str] = []
+        for raw in targets:
+            if raw.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel_part = raw.split("#", 1)[0].split("?", 1)[0]
+            if not rel_part:
+                continue
+            resolved = (REPO_ROOT / rel_part).resolve()
+            if not resolved.exists():
+                missing.append(raw)
+
+        self.assertEqual(missing, [], f"README.md 存在失效的本地相对链接或图片路径: {missing}")
+
+        expected_assets = [
+            "docs/assets/01-harness-overview-light.png",
+            "docs/assets/01-harness-overview-dark.png",
+            "docs/assets/02-anti-polling-and-hooks-light.png",
+            "docs/assets/02-anti-polling-and-hooks-dark.png",
+            "docs/assets/03-runtime-and-build-pool-light.png",
+            "docs/assets/03-runtime-and-build-pool-dark.png",
+        ]
+        for asset in expected_assets:
+            self.assertIn(asset, text, f"README.md 未嵌入架构配图: {asset}")
+            self.assertTrue((REPO_ROOT / asset).is_file(), f"缺少架构配图文件: {asset}")
 
 
 if __name__ == "__main__":
