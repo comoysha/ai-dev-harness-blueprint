@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>全局主干架构与四段式人机协同闭环</title>
+  <style>
+    :root,
+    [data-theme="light"] {
+      --bg: #f6f7f9;
+      --canvas: #ffffff;
+      --surface: #f9fafb;
+      --surface-elevated: #ffffff;
+      --border: #e4e7ec;
+      --border-strong: #d0d5dd;
+      --text: #101828;
+      --text-secondary: #475467;
+      --text-muted: #667085;
+      --accent: #1d4ed8;
+      --accent-soft: #eff4ff;
+      --accent-border: #c7d7fe;
+      --good: #067647;
+      --good-soft: #ecfdf3;
+      --good-border: #abefc6;
+      --warn: #b54708;
+      --warn-soft: #fffaeb;
+      --warn-border: #fedf89;
+      --guard: #b42318;
+      --guard-soft: #fef3f2;
+      --guard-border: #fecdca;
+      --line: #98a2b3;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px -12px rgba(16, 24, 40, 0.08);
+      --pill-bg: #f2f4f7;
+      --pill-text: #344054;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b0d12;
+      --canvas: #11151d;
+      --surface: #161b26;
+      --surface-elevated: #1a2130;
+      --border: #252d3d;
+      --border-strong: #344054;
+      --text: #f3f5f8;
+      --text-secondary: #b7c0ce;
+      --text-muted: #8b95a7;
+      --accent: #6ea8fe;
+      --accent-soft: #13213a;
+      --accent-border: #24406e;
+      --good: #47cd89;
+      --good-soft: #0c261c;
+      --good-border: #164f38;
+      --warn: #fdb022;
+      --warn-soft: #2b200d;
+      --warn-border: #593e12;
+      --guard: #f97066;
+      --guard-soft: #2d1414;
+      --guard-border: #5e2422;
+      --line: #4b576d;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px -12px rgba(0, 0, 0, 0.6);
+      --pill-bg: #1f2736;
+      --pill-text: #cbd4e1;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding: 24px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+
+    .board {
+      width: 1400px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 32px 34px 30px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .eyebrow {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 6px;
+    }
+
+    h1 {
+      font-size: 25px;
+      line-height: 1.25;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .subtitle {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      margin-top: 6px;
+      line-height: 1.5;
+    }
+
+    .header-meta {
+      display: flex;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--pill-bg);
+      color: var(--pill-text);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .chip-accent {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
+    .mono {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 0.92em;
+    }
+
+    .icon {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.65;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .icon-sm {
+      width: 14px;
+      height: 14px;
+    }
+
+    /* Layer 1: Control Plane */
+    .control-plane {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .layer-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .layer-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .layer-title .icon {
+      color: var(--accent);
+    }
+
+    .layer-note {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .projects-row {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr) 1.3fr;
+      gap: 10px;
+      align-items: stretch;
+    }
+
+    .proj-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .proj-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .proj-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .proj-tag {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10px;
+      padding: 1.5px 6px;
+      border-radius: 5px;
+      background: var(--pill-bg);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+    }
+
+    .proj-desc {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.35;
+    }
+
+    .proj-manifest {
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 4px;
+    }
+
+    .proj-manifest-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 650;
+      color: var(--accent);
+    }
+
+    .proj-manifest-sub {
+      font-size: 11px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    /* Connector Strip */
+    .down-strip {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 10px;
+      margin: -8px 0;
+      color: var(--text-muted);
+      font-size: 11.5px;
+    }
+
+    .down-line {
+      height: 1px;
+      width: 120px;
+      background: var(--border-strong);
+    }
+
+    /* Layer 2: 4-Stage Pipeline */
+    .pipeline-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .pipeline-grid {
+      display: grid;
+      grid-template-columns: 1fr 26px 1fr 26px 1fr 26px 1fr;
+      align-items: stretch;
+      gap: 0;
+    }
+
+    .arrow-col {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--line);
+    }
+
+    .stage-card {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      position: relative;
+    }
+
+    .stage-card.stage-1 { border-top: 3px solid var(--accent); }
+    .stage-card.stage-2 { border-top: 3px solid var(--warn); }
+    .stage-card.stage-3 { border-top: 3px solid var(--good); }
+    .stage-card.stage-4 { border-top: 3px solid var(--guard); }
+
+    .stage-kicker {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .stage-num {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .stage-1 .stage-num { color: var(--accent); }
+    .stage-2 .stage-num { color: var(--warn); }
+    .stage-3 .stage-num { color: var(--good); }
+    .stage-4 .stage-num { color: var(--guard); }
+
+    .role-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .stage-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.3;
+    }
+
+    .stage-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6.5px;
+      flex: 1;
+    }
+
+    .stage-list li {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      padding-left: 12px;
+      position: relative;
+    }
+
+    .stage-list li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 7px;
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 50%;
+      background: var(--border-strong);
+    }
+
+    .stage-list li strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .stage-subbox {
+      border-radius: 9px;
+      padding: 9px 11px;
+      font-size: 11.2px;
+      line-height: 1.42;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .stage-subbox .subbox-title {
+      font-weight: 650;
+      font-size: 11px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .subbox-accent { background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--text-secondary); }
+    .subbox-accent .subbox-title { color: var(--accent); }
+    .subbox-warn { background: var(--warn-soft); border: 1px solid var(--warn-border); color: var(--text-secondary); }
+    .subbox-warn .subbox-title { color: var(--warn); }
+    .subbox-good { background: var(--good-soft); border: 1px solid var(--good-border); color: var(--text-secondary); }
+    .subbox-good .subbox-title { color: var(--good); }
+    .subbox-guard { background: var(--guard-soft); border: 1px solid var(--guard-border); color: var(--text-secondary); }
+    .subbox-guard .subbox-title { color: var(--guard); }
+
+    /* Feedback Loops Bar */
+    .loop-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 10px;
+    }
+
+    .loop-item {
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: 10px;
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 11.6px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .loop-item .icon {
+      color: var(--text-muted);
+    }
+
+    .loop-item strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    /* Layer 3: Asymmetric Failure Boundary */
+    .boundary-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+
+    .boundary-card {
+      border-radius: 14px;
+      padding: 15px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .boundary-open {
+      background: var(--good-soft);
+      border: 1px solid var(--good-border);
+    }
+
+    .boundary-closed {
+      background: var(--guard-soft);
+      border: 1px solid var(--guard-border);
+    }
+
+    .boundary-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .boundary-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .boundary-open .boundary-title { color: var(--good); }
+    .boundary-closed .boundary-title { color: var(--guard); }
+
+    .boundary-principle {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .tag-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+
+    .btag {
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 7px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .boundary-foot {
+      font-size: 11.8px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    /* Footer */
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="board" id="canvas-root">
+    <!-- Header -->
+    <div class="header">
+      <div>
+        <div class="eyebrow">ARCHITECTURE 01 · HARNESS OVERVIEW</div>
+        <h1>全局主干架构与四段式人机协同闭环</h1>
+        <div class="subtitle">以单份声明式底座控制面并发驾驭 5～6 个多端全栈项目，把可靠性写进确定性代码闸门与持久化热验收现场</div>
+      </div>
+      <div class="header-meta">
+        <span class="chip chip-accent">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 3l8 4v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4z"/><path d="M9 12l2 2 4-4"/></svg>
+          三权分立 · 接近完全体
+        </span>
+        <span class="chip">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          单仓零依赖参考实现 × 7
+        </span>
+      </div>
+    </div>
+
+    <!-- Layer 1: Control Plane -->
+    <div class="control-plane">
+      <div class="layer-head">
+        <div class="layer-title">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg>
+          单底座声明式控制面（逻辑入口 <span class="mono">current/</span> 物理只读，全本机仅此一份）
+        </div>
+        <div class="layer-note">只通过 <span class="mono">project-manifest.json</span> 接入各业务仓库，严禁复制脚本进项目</div>
+      </div>
+      <div class="projects-row">
+        <div class="proj-card">
+          <div class="proj-top"><span class="proj-name">acme-web</span><span class="proj-tag">Web</span></div>
+          <div class="proj-desc">管理台与公开站点，隔离端口槽位 + 浏览器增量实测</div>
+        </div>
+        <div class="proj-card">
+          <div class="proj-top"><span class="proj-name">acme-ios</span><span class="proj-tag">iOS</span></div>
+          <div class="proj-desc">原生客户端，真机/模拟器独占租约 + OTA 包内契约</div>
+        </div>
+        <div class="proj-card">
+          <div class="proj-top"><span class="proj-name">acme-android</span><span class="proj-tag">Android</span></div>
+          <div class="proj-desc">跨节点 Gradle 打包，共享工具链缓存溢流构建</div>
+        </div>
+        <div class="proj-card">
+          <div class="proj-top"><span class="proj-name">acme-mini</span><span class="proj-tag">H5/小程序</span></div>
+          <div class="proj-desc">同源 H5 竖屏自动预览 + 分支体验版人工扫码</div>
+        </div>
+        <div class="proj-card">
+          <div class="proj-top"><span class="proj-name">acme-api</span><span class="proj-tag">Backend</span></div>
+          <div class="proj-desc">隔离库副本 + 容器归属核验 + 跨卡 <span class="mono">--after</span> 接力</div>
+        </div>
+        <div class="proj-manifest">
+          <div class="proj-manifest-title">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg>
+            <span class="mono">project-manifest.json</span>
+          </div>
+          <div class="proj-manifest-sub">声明测试路由、绑定影响面、热测试台启停、发布契约与 <span class="mono">hooks</span> 护栏（支持按端拆分）</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="down-strip">
+      <div class="down-line"></div>
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+      <span>任务看板为唯一真相源（无本地影子状态 JSON）· 驱动四段式主干流水线</span>
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+      <div class="down-line"></div>
+    </div>
+
+    <!-- Layer 2: 4-Stage Closed Loop -->
+    <div class="pipeline-wrap">
+      <div class="pipeline-grid">
+        <!-- Stage 1 -->
+        <div class="stage-card stage-1">
+          <div class="stage-kicker">
+            <span class="stage-num">STAGE 01 · in_progress</span>
+            <span class="role-badge">开发 Agent</span>
+          </div>
+          <div class="stage-title">
+            <svg class="icon" viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            持久化 Worktree 热开发
+          </div>
+          <ul class="stage-list">
+            <li><strong>工作区绑定任务周期</strong>：固定入口如 <span class="mono">~/acme-app-wt-issue-17</span>，会话结束不销毁</li>
+            <li><strong>开发现场即验收现场</strong>：独占端口槽位 + 隔离 DB 副本 + 初始化指纹缓存</li>
+            <li><strong>跨 Harness 薄 Hook 护栏</strong>：敏感路径 / 密钥 <span class="mono">+</span> 行 / 高危命令 / 60s 反轮询冷却</li>
+            <li><strong>左移秒级快检</strong>：<span class="mono">ast.parse</span>（零 <span class="mono">__pycache__</span>）与单文件 <span class="mono">ruff</span> 快检</li>
+          </ul>
+          <div class="stage-subbox subbox-accent">
+            <div class="subbox-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              收口动作：gate prepare
+            </div>
+            <div>同步主分支、核对绑定影响、跑全量检查、起热测试台、暴露 Tailscale HTTPS 并写入待验收记录</div>
+          </div>
+        </div>
+
+        <div class="arrow-col">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 12h16M14 6l6 6-6 6"/></svg>
+        </div>
+
+        <!-- Stage 2 -->
+        <div class="stage-card stage-2">
+          <div class="stage-kicker">
+            <span class="stage-num">STAGE 02 · agent_review</span>
+            <span class="role-badge">独立审阅 Agent</span>
+          </div>
+          <div class="stage-title">
+            <svg class="icon" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/><path d="M8.5 11l1.8 1.8 3.2-3.6"/></svg>
+            独立代码审与快通道
+          </div>
+          <ul class="stage-list">
+            <li><strong>防早停全量通读</strong>：逐文件审阅 Diff 并核查关联调用方，杜绝发现 1 处即收工</li>
+            <li><strong>P0 / P1 / P2 分级</strong>：输出唯一结构化 <span class="mono">local-code-review</span> 标记块</li>
+            <li><strong>2 次打回熔断防死循环</strong>：前 2 次全新会话定点返工，第 3 次自动转人工介入</li>
+            <li><strong>角色权限硬隔离</strong>：无业务写权限，禁止篡改测试标记或执行合并</li>
+          </ul>
+          <div class="stage-subbox subbox-warn">
+            <div class="subbox-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg>
+              人类单向「免审」快通道
+            </div>
+            <div>仅人类可加签直跳过代码审，但绝不跳过 prepare/confirm，诚实保留 <span class="mono">code_reviewed=False</span></div>
+          </div>
+        </div>
+
+        <div class="arrow-col">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 12h16M14 6l6 6-6 6"/></svg>
+        </div>
+
+        <!-- Stage 3 -->
+        <div class="stage-card stage-3">
+          <div class="stage-kicker">
+            <span class="stage-num">STAGE 03 · agent_test</span>
+            <span class="role-badge">单端测试专员</span>
+          </div>
+          <div class="stage-title">
+            <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+            单端增量 UI 实测分诊
+          </div>
+          <ul class="stage-list">
+            <li><strong>Web / iOS 严格分流</strong>：单 run 只测单端，拒绝双端混测与仓内写测试代码</li>
+            <li><strong>可测性红绿灯分诊</strong>：纯硬件/扫码/支付/静默授权直判红灯，跳过无效回归</li>
+            <li><strong>看图裁决与有限自愈</strong>：仓外目录跑增量断言 + 肉眼核图，选择器最多自愈 1 次</li>
+            <li><strong>小程序同源 H5 预览</strong>：竖屏自动验 UI，通过后再触发体验版分支包</li>
+          </ul>
+          <div class="stage-subbox subbox-good">
+            <div class="subbox-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
+              三态防假绿裁决契约
+            </div>
+            <div><strong>approved</strong> 通过 ｜ <strong>handoff_human</strong> 严禁标绿并挂警示标签 ｜ <strong>changes_requested</strong> 打回返工</div>
+          </div>
+        </div>
+
+        <div class="arrow-col">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M4 12h16M14 6l6 6-6 6"/></svg>
+        </div>
+
+        <!-- Stage 4 -->
+        <div class="stage-card stage-4">
+          <div class="stage-kicker">
+            <span class="stage-num">STAGE 04 · in_review</span>
+            <span class="role-badge">人类 Owner 独占</span>
+          </div>
+          <div class="stage-title">
+            <svg class="icon" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 18h4"/></svg>
+            异地验收与合并闸
+          </div>
+          <ul class="stage-list">
+            <li><strong>Tailscale 私有 HTTPS</strong>：自动暴露 <span class="mono">dev-box.example.ts.net</span> 热测试台</li>
+            <li><strong>OTA 双哈希包内契约</strong>：安装页包地址与包内 API 自动绑定、反向验签</li>
+            <li><strong>一次问全 + 双段交接</strong>：技术交接与产品摘要分离，手机端一字拍板</li>
+            <li><strong>安全收尾自动回收</strong>：精确 <span class="mono">unexpose</span> + 下架分支包 + 拆 Worktree</li>
+          </ul>
+          <div class="stage-subbox subbox-guard">
+            <div class="subbox-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+              独占口令：gate confirm
+            </div>
+            <div>校验操作者身份、时间单调性、PR <span class="mono">head_sha</span> 钉死与重叠重测，严禁 Agent 自批合并</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Feedback Loops -->
+      <div class="loop-bar">
+        <div class="loop-item">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          <div><strong>审测打回闭环：</strong>退回 <span class="mono">in_progress</span> 强制开全新会话定点修改，人类回复后清零熔断计数</div>
+        </div>
+        <div class="loop-item">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <div><strong>共创无损接棒：</strong>探索态保留现场 → 定稿写五段式 Spec+Plan → 原地交棒开发 Agent 硬化收口</div>
+        </div>
+        <div class="loop-item">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 8v4l3 3"/><circle cx="12" cy="12" r="9"/></svg>
+          <div><strong>14 天取消防丢活：</strong>取消任务前先将脏改动与提交快照归档 <span class="mono">cancel-archive/</span> 保留 14 天</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Layer 3: Asymmetric Failure Strategy -->
+    <div class="boundary-grid">
+      <div class="boundary-card boundary-open">
+        <div class="boundary-head">
+          <div class="boundary-title">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            便利层 · Fail-Open（故障降级不挡路）
+          </div>
+          <span class="boundary-principle">记录诊断，继续研发</span>
+        </div>
+        <div class="tag-grid">
+          <span class="btag">IM 进度通知推送</span>
+          <span class="btag">自动派发续跑唤醒</span>
+          <span class="btag">PostToolUse 辅助快检</span>
+          <span class="btag">护栏统计 hooks-stats</span>
+          <span class="btag">旧分支镜像清理</span>
+          <span class="btag">常驻日志轮转异常</span>
+        </div>
+        <div class="boundary-foot">辅助工具链自身的瞬时故障、缺 linter 或统计文件异常绝不允许卡死正常编码与交付主链路。</div>
+      </div>
+
+      <div class="boundary-card boundary-closed">
+        <div class="boundary-head">
+          <div class="boundary-title">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/></svg>
+            安全层 · Fail-Closed（宁可不合绝不误合）
+          </div>
+          <span class="boundary-principle">立即拦截，保留现场</span>
+        </div>
+        <div class="tag-grid">
+          <span class="btag">gate confirm 合并闸</span>
+          <span class="btag">包内 env 双哈希核验</span>
+          <span class="btag">私有构建输入白名单</span>
+          <span class="btag">Tailscale 精确 unexpose</span>
+          <span class="btag">防丢活 Worktree 回收</span>
+          <span class="btag">只读运行态冒烟门禁</span>
+        </div>
+        <div class="boundary-foot">涉及不可逆合并、线上凭据、环境错连或未推送代码销毁的边界，任何异常一律硬阻断并交人类处置。</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>ai-dev-harness-blueprint · 公开蒸馏架构蓝图（所有仓库名、域名与路径均已脱敏占位）</span>
+      <span class="mono">docs/diagrams/01-harness-overview.html · 2x Retina</span>
+    </div>
+  </div>
+</body>
+</html>

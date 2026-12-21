@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>根治后台轮询风暴与跨 Harness 左移护栏</title>
+  <style>
+    :root,
+    [data-theme="light"] {
+      --bg: #f6f7f9;
+      --canvas: #ffffff;
+      --surface: #f9fafb;
+      --surface-elevated: #ffffff;
+      --border: #e4e7ec;
+      --border-strong: #d0d5dd;
+      --text: #101828;
+      --text-secondary: #475467;
+      --text-muted: #667085;
+      --accent: #1d4ed8;
+      --accent-soft: #eff4ff;
+      --accent-border: #c7d7fe;
+      --good: #067647;
+      --good-soft: #ecfdf3;
+      --good-border: #abefc6;
+      --bad: #b42318;
+      --bad-soft: #fef3f2;
+      --bad-border: #fecdca;
+      --warn: #b54708;
+      --warn-soft: #fffaeb;
+      --warn-border: #fedf89;
+      --bar-track: #eaecf0;
+      --bar-bad: #d92d20;
+      --bar-good: #079455;
+      --bar-muted: #98a2b3;
+      --pill-bg: #f2f4f7;
+      --pill-text: #344054;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px -12px rgba(16, 24, 40, 0.08);
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b0d12;
+      --canvas: #11151d;
+      --surface: #161b26;
+      --surface-elevated: #1a2130;
+      --border: #252d3d;
+      --border-strong: #344054;
+      --text: #f3f5f8;
+      --text-secondary: #b7c0ce;
+      --text-muted: #8b95a7;
+      --accent: #6ea8fe;
+      --accent-soft: #13213a;
+      --accent-border: #24406e;
+      --good: #47cd89;
+      --good-soft: #0c261c;
+      --good-border: #164f38;
+      --bad: #f97066;
+      --bad-soft: #2d1414;
+      --bad-border: #5e2422;
+      --warn: #fdb022;
+      --warn-soft: #2b200d;
+      --warn-border: #593e12;
+      --bar-track: #252d3d;
+      --bar-bad: #f04438;
+      --bar-good: #17b26a;
+      --bar-muted: #5a657a;
+      --pill-bg: #1f2736;
+      --pill-text: #cbd4e1;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px -12px rgba(0, 0, 0, 0.6);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding: 24px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+
+    .board {
+      width: 1400px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 32px 34px 28px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .mono { font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace; font-size: 0.92em; }
+
+    .icon {
+      width: 16px; height: 16px; flex-shrink: 0;
+      stroke: currentColor; fill: none;
+      stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round;
+    }
+    .icon-sm { width: 14px; height: 14px; }
+
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 24px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .eyebrow {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--accent); margin-bottom: 6px;
+    }
+
+    h1 { font-size: 25px; line-height: 1.25; font-weight: 700; letter-spacing: -0.02em; }
+    .subtitle { font-size: 13.5px; color: var(--text-secondary); margin-top: 6px; line-height: 1.5; }
+
+    .kpi-pill {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: var(--good-soft);
+      border: 1px solid var(--good-border);
+      border-radius: 12px;
+      padding: 10px 16px;
+      flex-shrink: 0;
+    }
+    .kpi-num { font-size: 26px; font-weight: 800; color: var(--good); letter-spacing: -0.03em; line-height: 1; }
+    .kpi-label { font-size: 11.5px; color: var(--text-secondary); line-height: 1.35; }
+    .kpi-label strong { color: var(--text); display: block; font-size: 12.5px; }
+
+    /* Two-column main comparison */
+    .split {
+      display: grid;
+      grid-template-columns: 0.92fr 1.18fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+
+    .panel {
+      border-radius: 16px;
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .panel-bad {
+      background: var(--bad-soft);
+      border: 1px solid var(--bad-border);
+    }
+
+    .panel-good {
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .panel-title {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 16px; font-weight: 700;
+    }
+    .panel-bad .panel-title { color: var(--bad); }
+    .panel-good .panel-title { color: var(--text); }
+
+    .badge {
+      font-size: 11px; font-weight: 600;
+      padding: 3px 9px; border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .badge-bad { color: var(--bad); border-color: var(--bad-border); }
+    .badge-good { color: var(--good); border-color: var(--good-border); background: var(--good-soft); }
+
+    /* Vertical Flow in Left Panel */
+    .vflow {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .vstep {
+      background: var(--canvas);
+      border: 1px solid var(--bad-border);
+      border-radius: 10px;
+      padding: 10px 13px;
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+    }
+
+    .vnum {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; font-weight: 700;
+      width: 22px; height: 22px; border-radius: 6px;
+      background: var(--bad-soft); color: var(--bad);
+      border: 1px solid var(--bad-border);
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0; margin-top: 1px;
+    }
+
+    .vstep-body { font-size: 12.2px; color: var(--text-secondary); line-height: 1.45; }
+    .vstep-body strong { color: var(--text); font-weight: 650; }
+
+    .varrow {
+      display: flex; justify-content: center;
+      color: var(--bad);
+      height: 12px; align-items: center;
+    }
+
+    /* Data Evidence Card */
+    .evidence-card {
+      background: var(--canvas);
+      border: 1px solid var(--bad-border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      margin-top: auto;
+    }
+
+    .ev-title {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12.5px; font-weight: 700; color: var(--text);
+    }
+    .ev-sub { font-size: 11px; color: var(--text-muted); font-weight: 500; }
+
+    .big-stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 8px;
+    }
+
+    .stat-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+    }
+    .stat-box.hot {
+      background: var(--bad-soft);
+      border-color: var(--bad-border);
+    }
+    .stat-val { font-size: 19px; font-weight: 800; letter-spacing: -0.02em; color: var(--text); line-height: 1.2; }
+    .stat-box.hot .stat-val { color: var(--bad); }
+    .stat-key { font-size: 10.8px; color: var(--text-muted); margin-top: 2px; }
+
+    .bar-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .bar-track {
+      height: 18px; width: 100%; border-radius: 6px;
+      background: var(--bar-track);
+      overflow: hidden;
+      display: flex;
+    }
+    .bar-fill-bad { width: 66.4%; background: var(--bar-bad); height: 100%; }
+    .bar-fill-rest { width: 33.6%; background: var(--bar-muted); height: 100%; opacity: 0.45; }
+
+    .bar-legend {
+      display: flex; justify-content: space-between;
+      font-size: 11px; color: var(--text-secondary);
+    }
+    .dot {
+      display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; vertical-align: middle;
+    }
+
+    .ev-note {
+      font-size: 11.4px; color: var(--text-secondary); line-height: 1.42;
+      padding-top: 8px; border-top: 1px dashed var(--border);
+    }
+
+    /* Right panel: 4 deterministic layers */
+    .layers {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      flex: 1;
+    }
+
+    .lcard {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .lcard.accent { border-top: 3px solid var(--accent); }
+    .lcard.good { border-top: 3px solid var(--good); }
+    .lcard.warn { border-top: 3px solid var(--warn); }
+
+    .lhead {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
+    .lnum {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px; font-weight: 700;
+      padding: 2px 7px; border-radius: 5px;
+      background: var(--pill-bg); color: var(--pill-text);
+    }
+    .lcard.accent .lnum { background: var(--accent-soft); color: var(--accent); }
+    .lcard.good .lnum { background: var(--good-soft); color: var(--good); }
+    .lcard.warn .lnum { background: var(--warn-soft); color: var(--warn); }
+
+    .lscope { font-size: 10.5px; color: var(--text-muted); font-weight: 500; }
+
+    .ltitle {
+      display: flex; align-items: center; gap: 7px;
+      font-size: 13.8px; font-weight: 700; color: var(--text);
+    }
+
+    .llist {
+      list-style: none; display: flex; flex-direction: column; gap: 5.5px;
+      font-size: 11.8px; color: var(--text-secondary); line-height: 1.44;
+    }
+    .llist li { padding-left: 11px; position: relative; }
+    .llist li::before {
+      content: ""; position: absolute; left: 0; top: 7px;
+      width: 4px; height: 4px; border-radius: 50%; background: var(--border-strong);
+    }
+    .llist strong { color: var(--text); font-weight: 600; }
+
+    .callout {
+      margin-top: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      line-height: 1.38;
+    }
+
+    /* Outcome Strip */
+    .outcome-box {
+      background: var(--good-soft);
+      border: 1px solid var(--good-border);
+      border-radius: 12px;
+      padding: 13px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+    .outcome-text { font-size: 12.2px; color: var(--text-secondary); line-height: 1.45; }
+    .outcome-text strong { color: var(--good); font-weight: 700; }
+
+    .mini-bar {
+      width: 240px; flex-shrink: 0; display: flex; flex-direction: column; gap: 5px;
+    }
+    .mini-bar-track {
+      height: 12px; border-radius: 999px; background: var(--canvas); border: 1px solid var(--good-border); overflow: hidden;
+    }
+    .mini-bar-fill { width: 9%; height: 100%; background: var(--bar-good); }
+    .mini-bar-cap { font-size: 10.6px; color: var(--good); font-weight: 600; display: flex; justify-content: space-between; }
+
+    /* Bottom Strip: Cross-Harness Adapter Protocol */
+    .adapter-strip {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 18px;
+      display: grid;
+      grid-template-columns: 1.1fr 1fr 1fr;
+      gap: 14px;
+      align-items: center;
+    }
+    .ad-lead { display: flex; flex-direction: column; gap: 4px; }
+    .ad-title { display: flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 700; color: var(--text); }
+    .ad-desc { font-size: 11.6px; color: var(--text-secondary); line-height: 1.42; }
+
+    .proto-card {
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 13px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .proto-name { font-size: 12px; font-weight: 700; color: var(--accent); display: flex; justify-content: space-between; align-items: center; }
+    .proto-row { font-size: 11px; color: var(--text-secondary); line-height: 1.45; }
+
+    .footer {
+      display: flex; justify-content: space-between; align-items: center;
+      padding-top: 12px; border-top: 1px solid var(--border);
+      font-size: 11.5px; color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="board" id="canvas-root">
+    <!-- Header -->
+    <div class="header">
+      <div>
+        <div class="eyebrow">ARCHITECTURE 02 · ANTI-POLLING &amp; SHIFT-LEFT HOOKS</div>
+        <h1>根治后台轮询风暴与跨 Harness 左移护栏</h1>
+        <div class="subtitle">受 AI-native SDLC 体系化实践启发：先对真实会话日志做 Token 归因，再用「规则隔离 + 60s 冷却硬闸 + 秒级快检」双层确定性根治</div>
+      </div>
+      <div class="kpi-pill">
+        <div class="kpi-num">-90%+</div>
+        <div class="kpi-label">
+          <strong>后台轮询无效提示词开销</strong>
+          <span>消除 66.4% 全局 <span class="mono">cache_read</span> 空转</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Split Comparison -->
+    <div class="split">
+      <!-- Left: Before -->
+      <div class="panel panel-bad">
+        <div class="panel-head">
+          <div class="panel-title">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            优化前 · 隐蔽的 Token 黑洞
+          </div>
+          <span class="badge badge-bad">无冷却 · 通用提示词失灵</span>
+        </div>
+
+        <div class="vflow">
+          <div class="vstep">
+            <span class="vnum">01</span>
+            <div class="vstep-body"><strong>长耗时命令转入后台</strong>：构建、测试或部署脚本超过 10s 阈值，转交异步任务执行。</div>
+          </div>
+          <div class="varrow"><svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5"/></svg></div>
+          <div class="vstep">
+            <span class="vnum">02</span>
+            <div class="vstep-body"><strong>通用安全提示诱导盲目轮询</strong>：模型担心结束回合丢状态，每 <strong>2～4 秒</strong>循环调用 <span class="mono">status / list</span>。</div>
+          </div>
+          <div class="varrow"><svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5"/></svg></div>
+          <div class="vstep">
+            <span class="vnum">03</span>
+            <div class="vstep-body"><strong>上下文指数级重读放大</strong>：每次仅回传数字节进度，却触发<strong>整段长上下文全量重读</strong>。</div>
+          </div>
+        </div>
+
+        <div class="evidence-card">
+          <div class="ev-title">
+            <span>生产日志量化归因（优化前基线）</span>
+            <span class="ev-sub">4 天 · 145 个真实 Agent 会话</span>
+          </div>
+          <div class="big-stats">
+            <div class="stat-box">
+              <div class="stat-val">14.17亿</div>
+              <div class="stat-key">总 <span class="mono">cache_read</span> tokens</div>
+            </div>
+            <div class="stat-box hot">
+              <div class="stat-val">9.41亿</div>
+              <div class="stat-key">后台轮询吞噬量</div>
+            </div>
+            <div class="stat-box hot">
+              <div class="stat-val">66.4%</div>
+              <div class="stat-key">无效空转占比</div>
+            </div>
+          </div>
+          <div class="bar-wrap">
+            <div class="bar-track">
+              <div class="bar-fill-bad"></div>
+              <div class="bar-fill-rest"></div>
+            </div>
+            <div class="bar-legend">
+              <span><span class="dot" style="background: var(--bar-bad);"></span>后台状态轮询空转 66.4%</span>
+              <span><span class="dot" style="background: var(--bar-muted);"></span>实际编码与推理 33.6%</span>
+            </div>
+          </div>
+          <div class="ev-note">
+            结论：单靠换便宜模型或写软 Prompt 提醒无法根治，长上下文后半段模型仍会反复轮询，必须用确定性机制按 Harness 精准拦截。
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: After -->
+      <div class="panel panel-good">
+        <div class="panel-head">
+          <div class="panel-title">
+            <svg class="icon" style="color: var(--good);" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+            优化后 · 双层确定性根治与可观测护栏
+          </div>
+          <span class="badge badge-good">四道防线 · 异常严格 Fail-Open</span>
+        </div>
+
+        <div class="layers">
+          <div class="lcard accent">
+            <div class="lhead">
+              <span class="lnum">LAYER 01</span>
+              <span class="lscope">软规则精准隔离</span>
+            </div>
+            <div class="ltitle">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              按 Harness 覆写等待协议
+            </div>
+            <ul class="llist">
+              <li>仅对<strong>支持异步唤醒</strong>的对话式运行时注入覆写规则</li>
+              <li>命令转后台后直接结束回合，静默等待 <span class="mono">&lt;SYSTEM_MESSAGE&gt;</span></li>
+              <li><strong>零污染</strong>其他同步阻塞 CLI 工具，各守最稳健等待模型</li>
+            </ul>
+            <div class="callout">禁循环轮询、禁反复读日志、禁 <span class="mono">sleep</span> 空等</div>
+          </div>
+
+          <div class="lcard good">
+            <div class="lhead">
+              <span class="lnum">LAYER 02</span>
+              <span class="lscope">非 Git 目录前置</span>
+            </div>
+            <div class="ltitle">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              PreToolUse 60s 冷却硬闸
+            </div>
+            <ul class="llist">
+              <li>在仓库反查<strong>之前</strong>执行，100% 覆盖临时非 Git 起跑目录</li>
+              <li>按 <span class="mono">(conversation_id, task_id)</span> 原子记录查询时间戳</li>
+              <li><span class="mono">kill</span> / <span class="mono">send_input</span> 等控制动作永远放行，不误伤</li>
+            </ul>
+            <div class="callout">冷却内再查立即拦截，并注入明确纠偏指令</div>
+          </div>
+
+          <div class="lcard warn">
+            <div class="lhead">
+              <span class="lnum">LAYER 03</span>
+              <span class="lscope">Build 期左移反馈</span>
+            </div>
+            <div class="ltitle">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg>
+              PostToolUse 秒级语法快检
+            </div>
+            <ul class="llist">
+              <li>Python 用 <span class="mono">ast.parse</span>（零 <span class="mono">__pycache__</span> 脏文件副作用）</li>
+              <li>按声明调用单文件 <span class="mono">ruff</span>（超时 5s / 上限 15s）</li>
+              <li>同步检查 JSON 语法与 Git 合并冲突标记</li>
+            </ul>
+            <div class="callout">改完 1 秒拦低级错，大幅减少重复后台构建</div>
+          </div>
+
+          <div class="lcard accent">
+            <div class="lhead">
+              <span class="lnum">LAYER 04</span>
+              <span class="lscope">持续防静默失效</span>
+            </div>
+            <div class="ltitle">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 3 5-6"/></svg>
+              30 天滚动护栏观测统计
+            </div>
+            <ul class="llist">
+              <li><span class="mono">hooks-stats.json</span> 按日聚合放行 / 拦截 / 缺工具次数</li>
+              <li>细化 <span class="mono">by_harness</span>、<span class="mono">by_event</span> 与缺失 linter 列表</li>
+              <li>自动裁剪超过 30 天旧键，损坏或无权限静默跳过</li>
+            </ul>
+            <div class="callout">让每道护栏的命中率与健康度长期可见</div>
+          </div>
+        </div>
+
+        <div class="outcome-box">
+          <div class="outcome-text">
+            <strong>治理结果：</strong>规则覆写与 60s 冷却硬闸形成双保险，后台任务轮询产生的无效提示词开销直降 <strong>90%+</strong>，并由单文件快检进一步压低返工轮次。
+          </div>
+          <div class="mini-bar">
+            <div class="mini-bar-cap"><span>剩余极少量合法查询</span><span>&lt;10%</span></div>
+            <div class="mini-bar-track"><div class="mini-bar-fill"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom: Thin Cross-Harness Adapter -->
+    <div class="adapter-strip">
+      <div class="ad-lead">
+        <div class="ad-title">
+          <svg class="icon" style="color: var(--accent);" viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+          单一纯函数规则引擎 + 极薄协议适配层
+        </div>
+        <div class="ad-desc">
+          全局仅安装一次，按目标文件路径（回退 <span class="mono">cwd</span>）动态反查受管仓库；同一套安全规则跨多工具复用，采用独立命名空间幂等安装/卸载。
+        </div>
+      </div>
+
+      <div class="proto-card">
+        <div class="proto-name"><span>codex 风格协议适配器</span><span class="mono">Codec A</span></div>
+        <div class="proto-row"><strong>放行：</strong><span class="mono">exit=0</span> + 空 stdout ｜ <strong>阻断：</strong><span class="mono">exit=2</span> + 原因写 stderr</div>
+        <div class="proto-row"><strong>告警回传：</strong><span class="mono">hookSpecificOutput.additionalContext</span></div>
+      </div>
+
+      <div class="proto-card">
+        <div class="proto-name"><span>agy 风格协议适配器</span><span class="mono">Codec B</span></div>
+        <div class="proto-row"><strong>放行：</strong><span class="mono">exit=0</span> + 严格空字符串 stdout ｜ <strong>阻断：</strong><span class="mono">decision: "deny"</span></div>
+        <div class="proto-row"><strong>告警回传：</strong><span class="mono">exit=0</span> + <span class="mono">{"overwriteResult": "..."}</span></div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>ai-dev-harness-blueprint · 对应章节 docs/05 · 参考实现 reference/cross-harness-hook-adapter/</span>
+      <span class="mono">docs/diagrams/02-anti-polling-and-hooks.html · 2x Retina</span>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>底座自举只读运行态隔离与 N 机异构构建池拓扑</title>
+  <style>
+    :root,
+    [data-theme="light"] {
+      --bg: #f6f7f9;
+      --canvas: #ffffff;
+      --surface: #f9fafb;
+      --surface-elevated: #ffffff;
+      --border: #e4e7ec;
+      --border-strong: #d0d5dd;
+      --text: #101828;
+      --text-secondary: #475467;
+      --text-muted: #667085;
+      --accent: #1d4ed8;
+      --accent-soft: #eff4ff;
+      --accent-border: #c7d7fe;
+      --good: #067647;
+      --good-soft: #ecfdf3;
+      --good-border: #abefc6;
+      --warn: #b54708;
+      --warn-soft: #fffaeb;
+      --warn-border: #fedf89;
+      --guard: #b42318;
+      --guard-soft: #fef3f2;
+      --guard-border: #fecdca;
+      --pill-bg: #f2f4f7;
+      --pill-text: #344054;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 8px 24px -12px rgba(16, 24, 40, 0.08);
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b0d12;
+      --canvas: #11151d;
+      --surface: #161b26;
+      --surface-elevated: #1a2130;
+      --border: #252d3d;
+      --border-strong: #344054;
+      --text: #f3f5f8;
+      --text-secondary: #b7c0ce;
+      --text-muted: #8b95a7;
+      --accent: #6ea8fe;
+      --accent-soft: #13213a;
+      --accent-border: #24406e;
+      --good: #47cd89;
+      --good-soft: #0c261c;
+      --good-border: #164f38;
+      --warn: #fdb022;
+      --warn-soft: #2b200d;
+      --warn-border: #593e12;
+      --guard: #f97066;
+      --guard-soft: #2d1414;
+      --guard-border: #5e2422;
+      --pill-bg: #1f2736;
+      --pill-text: #cbd4e1;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px -12px rgba(0, 0, 0, 0.6);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      padding: 24px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+
+    .board {
+      width: 1400px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 32px 34px 28px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .mono { font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace; font-size: 0.91em; }
+    .icon {
+      width: 16px; height: 16px; flex-shrink: 0;
+      stroke: currentColor; fill: none;
+      stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round;
+    }
+    .icon-sm { width: 14px; height: 14px; }
+
+    .header {
+      display: flex; justify-content: space-between; align-items: flex-end;
+      gap: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+    }
+    .eyebrow {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; font-weight: 600; letter-spacing: 0.08em;
+      text-transform: uppercase; color: var(--accent); margin-bottom: 6px;
+    }
+    h1 { font-size: 25px; line-height: 1.25; font-weight: 700; letter-spacing: -0.02em; }
+    .subtitle { font-size: 13.5px; color: var(--text-secondary); margin-top: 6px; line-height: 1.5; }
+
+    .header-meta { display: flex; gap: 8px; flex-shrink: 0; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: var(--pill-bg); color: var(--pill-text); border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    /* Main Split */
+    .split {
+      display: grid;
+      grid-template-columns: 1fr 1.12fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+
+    .panel-head {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding-bottom: 10px; border-bottom: 1px solid var(--border);
+    }
+    .panel-title {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 15.5px; font-weight: 700; color: var(--text);
+    }
+    .badge {
+      font-size: 10.8px; font-weight: 600;
+      padding: 2.5px 8px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--canvas); color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .badge-accent { color: var(--accent); border-color: var(--accent-border); background: var(--accent-soft); }
+    .badge-good { color: var(--good); border-color: var(--good-border); background: var(--good-soft); }
+
+    /* Left: Release Pipeline Steps */
+    .step-stack { display: flex; flex-direction: column; gap: 7px; }
+
+    .rstep {
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9.5px 12px;
+      display: grid;
+      grid-template-columns: 28px 1fr auto;
+      gap: 10px;
+      align-items: center;
+    }
+    .rstep.lock { border-left: 3px solid var(--guard); }
+    .rstep.smoke { border-left: 3px solid var(--warn); }
+    .rstep.swap { border-left: 3px solid var(--good); }
+    .rstep.src { border-left: 3px solid var(--accent); }
+
+    .rnum {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; font-weight: 700;
+      width: 26px; height: 26px; border-radius: 7px;
+      background: var(--pill-bg); color: var(--pill-text);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .rtitle { font-size: 12.8px; font-weight: 700; color: var(--text); }
+    .rdesc { font-size: 11.4px; color: var(--text-secondary); margin-top: 2px; line-height: 1.38; }
+    .rtag {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px; padding: 3px 7px; border-radius: 6px;
+      background: var(--surface); border: 1px solid var(--border); color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .rarrow {
+      display: flex; justify-content: center; color: var(--text-muted); height: 10px; align-items: center;
+    }
+
+    /* Symlink Isolation Box */
+    .iso-box {
+      background: var(--canvas);
+      border: 1px solid var(--accent-border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: auto;
+    }
+    .iso-title {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 12px; font-weight: 700; color: var(--accent);
+    }
+    .tree {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; line-height: 1.62; color: var(--text-secondary);
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 12px;
+    }
+    .tree .hi { color: var(--good); font-weight: 600; }
+    .tree .ro { color: var(--guard); font-weight: 600; }
+
+    .iso-rule {
+      display: flex; gap: 8px; align-items: flex-start;
+      font-size: 11.3px; color: var(--text-secondary); line-height: 1.42;
+    }
+    .iso-rule strong { color: var(--text); }
+
+    /* Right: Build Pool */
+    .queue-row {
+      display: grid;
+      grid-template-columns: 0.9fr 22px 1.25fr;
+      gap: 0;
+      align-items: stretch;
+    }
+    .mini-box {
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 13px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .mini-box.accent { border-color: var(--accent-border); background: var(--accent-soft); }
+    .mini-head { display: flex; align-items: center; gap: 6px; font-size: 12.2px; font-weight: 700; color: var(--text); }
+    .mini-box.accent .mini-head { color: var(--accent); }
+    .mini-body { font-size: 11.2px; color: var(--text-secondary); line-height: 1.42; }
+    .mid-arrow { display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
+
+    /* Backpressure Cards */
+    .bp-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .bp-card {
+      background: var(--warn-soft);
+      border: 1px solid var(--warn-border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 3px;
+    }
+    .bp-title { display: flex; align-items: center; gap: 6px; font-size: 11.8px; font-weight: 700; color: var(--warn); }
+    .bp-desc { font-size: 11.1px; color: var(--text-secondary); line-height: 1.4; }
+
+    /* Build Nodes */
+    .nodes-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .node-card {
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 11px 13px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .node-card.primary { border-top: 3px solid var(--accent); }
+    .node-card.fallback { border-top: 3px solid var(--good); }
+    .node-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .node-name { font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace; font-size: 12.5px; font-weight: 700; color: var(--text); }
+    .prio {
+      font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 5px;
+      background: var(--pill-bg); color: var(--pill-text);
+    }
+    .node-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+    .ntag {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.2px; padding: 1.5px 6px; border-radius: 5px;
+      background: var(--surface); border: 1px solid var(--border); color: var(--text-secondary);
+    }
+    .node-desc { font-size: 11.1px; color: var(--text-secondary); line-height: 1.4; }
+
+    /* Cache & Redactor */
+    .cache-card {
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 11px 13px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .cache-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; color: var(--text); }
+    .key-pill {
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.6px; padding: 3px 8px; border-radius: 6px;
+      background: var(--surface); border: 1px solid var(--border); color: var(--accent);
+    }
+    .cache-flow {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      font-size: 11.1px; color: var(--text-secondary); line-height: 1.42;
+    }
+    .cache-flow div {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px;
+    }
+    .cache-flow strong { color: var(--text); }
+
+    /* Bottom: 24h Hygiene Strip */
+    .hygiene-strip {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 12px;
+    }
+    .hcard {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 15px;
+      display: flex; gap: 11px; align-items: flex-start;
+    }
+    .hicon {
+      width: 32px; height: 32px; border-radius: 8px;
+      background: var(--canvas); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
+      color: var(--accent); flex-shrink: 0;
+    }
+    .htitle { font-size: 12.6px; font-weight: 700; color: var(--text); }
+    .hdesc { font-size: 11.2px; color: var(--text-secondary); margin-top: 3px; line-height: 1.42; }
+
+    .footer {
+      display: flex; justify-content: space-between; align-items: center;
+      padding-top: 12px; border-top: 1px solid var(--border);
+      font-size: 11.5px; color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="board" id="canvas-root">
+    <!-- Header -->
+    <div class="header">
+      <div>
+        <div class="eyebrow">ARCHITECTURE 03 · IMMUTABLE RUNTIME &amp; BUILD POOL</div>
+        <h1>底座自举只读运行态隔离与 N 机异构构建池拓扑</h1>
+        <div class="subtitle">开发底座源码永不污染线上守护进程，闲置节点弹性溢流打包并配合 24h 宿主机自清洁实现 7×24 稳定运行</div>
+      </div>
+      <div class="header-meta">
+        <span class="chip">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          物理只读 · 秒级回滚
+        </span>
+        <span class="chip">
+          <svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+          local + ssh 混合调度
+        </span>
+      </div>
+    </div>
+
+    <!-- Main Split -->
+    <div class="split">
+      <!-- Left: Self-Hosting Immutable Runtime -->
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <svg class="icon" style="color: var(--accent);" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            底座自举防炸 · 只读运行态发布流水线
+          </div>
+          <span class="badge badge-accent">四步原子切换</span>
+        </div>
+
+        <div class="step-stack">
+          <div class="rstep src">
+            <div class="rnum">01</div>
+            <div>
+              <div class="rtitle">开发主库修改 → <span class="mono">git archive</span> 干净导出</div>
+              <div class="rdesc">从已提交修订导出纯净 tarball，天然剔除 <span class="mono">.git</span> 与未跟踪脏文件，拒绝路径穿越</div>
+            </div>
+            <span class="rtag">无脏状态</span>
+          </div>
+          <div class="rarrow"><svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5"/></svg></div>
+
+          <div class="rstep lock">
+            <div class="rnum">02</div>
+            <div>
+              <div class="rtitle">预编译校验 + <span class="mono">chmod -R a-w</span> 物理只读锁</div>
+              <div class="rdesc">先字节码预编译再剥离写权限（保留 <span class="mono">+x</span>），严禁失控 Agent 原地改写运行中底座</div>
+            </div>
+            <span class="rtag">不可变快照</span>
+          </div>
+          <div class="rarrow"><svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5"/></svg></div>
+
+          <div class="rstep smoke">
+            <div class="rnum">03</div>
+            <div>
+              <div class="rtitle">核心入口离线冒烟门禁（9 组 CLI）</div>
+              <div class="rdesc">合并闸 / Hook / 构建池 / 桥接器等逐一离线探活；任一失败立即清理并保留原版</div>
+            </div>
+            <span class="rtag">Fail-Closed</span>
+          </div>
+          <div class="rarrow"><svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 5v14M7 14l5 5 5-5"/></svg></div>
+
+          <div class="rstep swap">
+            <div class="rnum">04</div>
+            <div>
+              <div class="rtitle">临时软链 + <span class="mono">os.replace</span> 原子切换</div>
+              <div class="rdesc">同级覆盖 <span class="mono">current</span> 实现零窗口切换，支持按历史索引秒级原子回滚至上一快照</div>
+            </div>
+            <span class="rtag">秒级回滚</span>
+          </div>
+        </div>
+
+        <div class="iso-box">
+          <div class="iso-title">
+            <span>目录域物理分离与逻辑软链约定</span>
+            <span class="mono" style="font-size: 10.5px;">严禁调用 Path.resolve()</span>
+          </div>
+          <div class="tree">
+            <div>~/.local/share/dev-platform/</div>
+            <div>├── releases/20261221-f6e5d4c/  <span class="ro">[物理只读 · chmod a-w]</span></div>
+            <div>├── current ──(atomic)──&gt; releases/20261221-f6e5d4c/  <span class="hi">[守护进程唯一入口]</span></div>
+            <div>└── browser/                  <span>[同级可写存量数据，发布绝不触碰]</span></div>
+          </div>
+          <div class="iso-rule">
+            <svg class="icon icon-sm" style="color: var(--accent); margin-top: 1px;" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg>
+            <div>守护进程始终引用<strong>逻辑路径 <span class="mono">current/</span></strong>，防启动时被 <span class="mono">.resolve()</span> 锁死在旧快照。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: N-Node Heterogeneous Build Pool -->
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <svg class="icon" style="color: var(--good);" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01M10 6h8M10 18h8"/></svg>
+            N 机优先级异构构建池与双层资源背压
+          </div>
+          <span class="badge badge-good">auto 溢流 / locked 锁定</span>
+        </div>
+
+        <div class="queue-row">
+          <div class="mini-box">
+            <div class="mini-head">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+              统一 FIFO 构建队列
+            </div>
+            <div class="mini-body">分支测试包走任务现场；正式主包使用一次性临时干净 Worktree（来自 <span class="mono">origin/main</span>）</div>
+          </div>
+          <div class="mid-arrow">
+            <svg class="icon" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </div>
+          <div class="mini-box accent">
+            <div class="mini-head">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/></svg>
+              BuildPoolScheduler 调度器
+            </div>
+            <div class="mini-body">按 <span class="mono">pool</span> 优先级匹配能力（ios/android）、健康状态与内存水位；<span class="mono">locked</span> 异常直拦不偷切</div>
+          </div>
+        </div>
+
+        <div class="bp-grid">
+          <div class="bp-card">
+            <div class="bp-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+              背压第 1 层 · 实时内存余量快检
+            </div>
+            <div class="bp-desc">派单前执行 <span class="mono">probe_headroom</span>，低于 <span class="mono">min_free_mb</span> 立即拒绝起构建，防 OOM 误杀热验收测试台。</div>
+          </div>
+          <div class="bp-card">
+            <div class="bp-title">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              背压第 2 层 · 15 分钟冷却窗口
+            </div>
+            <div class="bp-desc">触发 <span class="mono">ResourceBlocked</span> 即持久化 900s 冷却顺延其他节点，防高频 SSH 探活加剧雪崩。</div>
+          </div>
+        </div>
+
+        <div class="nodes-grid">
+          <div class="node-card primary">
+            <div class="node-top">
+              <span class="node-name">node-fast</span>
+              <span class="prio">优先级 1 · 首选</span>
+            </div>
+            <div class="node-tags">
+              <span class="ntag">transport=ssh</span>
+              <span class="ntag">ios + android</span>
+              <span class="ntag">BatchMode</span>
+            </div>
+            <div class="node-desc">远程高算力构建节点，免交互 SSH 投递；产物与回执回传主节点验签后挂载 OTA。</div>
+          </div>
+          <div class="node-card fallback">
+            <div class="node-top">
+              <span class="node-name">node-mac</span>
+              <span class="prio">优先级 2 · 溢流</span>
+            </div>
+            <div class="node-tags">
+              <span class="ntag">transport=local</span>
+              <span class="ntag">ios</span>
+              <span class="ntag">免 SSH 直调</span>
+            </div>
+            <div class="node-desc">本机直调节点，当远程节点冷却或内存不足时在 <span class="mono">auto</span> 模式下平滑承接构建队列。</div>
+          </div>
+        </div>
+
+        <div class="cache-card">
+          <div class="cache-head">
+            <span>三重指纹共享增量缓存与脏缓存自愈</span>
+            <span class="key-pill">(repo, recipe, toolchain_sha256)</span>
+          </div>
+          <div class="cache-flow">
+            <div><strong>跨分支共享 + 升级隔离：</strong>同项目同工具链复用缓存，SDK/Xcode 升级指纹变化自动切桶防不兼容。</div>
+            <div><strong>单次干净重试：</strong>识别脏缓存错 → 清桶 → 最多 <span class="mono">1</span> 次 <span class="mono">clean=True</span> 重试；代码编译错立即 Fail-Closed。</div>
+          </div>
+        </div>
+
+        <div class="cache-card" style="margin-top: auto;">
+          <div class="cache-head">
+            <span>受控私有输入白名单与跨分片流式日志脱敏</span>
+            <span class="key-pill">StreamLogRedactor · [REDACTED]</span>
+          </div>
+          <div class="mini-body">仅注入白名单键名；滑窗缓冲（<span class="mono">_carry</span>）拦截跨 stdout 分片劈开的私钥/口令并替换为占位符，仅输出单行摘要。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Strip: Host Hygiene -->
+    <div class="hygiene-strip">
+      <div class="hcard">
+        <div class="hicon">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>
+        </div>
+        <div>
+          <div class="htitle">宿主机 24h 节流分级自清洁</div>
+          <div class="hdesc">按访问时间与磁盘水位回收过期构建缓存、H5 预览目录与旧快照，自动跳过活跃任务锁占用路径。</div>
+        </div>
+      </div>
+      <div class="hcard">
+        <div class="hicon">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 18v-6M9 15l3 3 3-3"/></svg>
+        </div>
+        <div>
+          <div class="htitle"><span class="mono">copytruncate</span> 保 inode 日志轮转</div>
+          <div class="hdesc">超阈值先复制 <span class="mono">gzip</span> 归档再原地截断，守护进程无需重启重开 fd；合并闸静态拦高频无界日志写入。</div>
+        </div>
+      </div>
+      <div class="hcard">
+        <div class="hicon">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M21 8v13H3V8M1 3h22v5H1zM10 12h4"/></svg>
+        </div>
+        <div>
+          <div class="htitle">14 天取消防丢活快照归档</div>
+          <div class="hdesc">取消含未提交/未推送工作的任务前自动封存至 <span class="mono">cancel-archive/</span>，固定保留 14 天防误删心血。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>ai-dev-harness-blueprint · 对应章节 docs/06 &amp; docs/07 · 参考实现 immutable-runtime-release / build-pool-scheduler</span>
+      <span class="mono">docs/diagrams/03-runtime-and-build-pool.html · 2x Retina</span>
+    </div>
+  </div>
+</body>
+</html>
